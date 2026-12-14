@@ -12,6 +12,8 @@ from typing import Any
 
 import pandas as pd
 
+MAX_MONTHS = 24
+
 
 def _local_name(tag: str) -> str:
     if "}" in tag:
@@ -93,24 +95,26 @@ def _parse_amount(val: Any) -> float:
         return 0.0
 
 
-def _normalize_date_and_period(raw_date: str, file_name: str) -> tuple[str, str, str]:
-    d = (raw_date or "").strip()
-    m_iso = re.search(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", d)
-    if m_iso:
-        y, m, day = m_iso.group(1), m_iso.group(2).zfill(2), m_iso.group(3).zfill(2)
-        return f"{y}-{m}-{day}", f"{y}-{m}", y
+def _normalize_date_and_period(raw_date: str, fallback_ym: str, file_name: str) -> tuple[str, str, str]:
+    for cand in (raw_date or "", fallback_ym or "", file_name or ""):
+        s = str(cand).strip()
+        m_iso = re.search(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", s)
+        if m_iso:
+            y, m, day = m_iso.group(1), m_iso.group(2).zfill(2), m_iso.group(3).zfill(2)
+            return f"{y}-{m}-{day}", f"{y}-{m}", y
 
-    m_tr = re.search(r"(\d{1,2})[./-](\d{1,2})[./-](\d{4})", d)
-    if m_tr:
-        day, m, y = m_tr.group(1).zfill(2), m_tr.group(2).zfill(2), m_tr.group(3)
-        return f"{y}-{m}-{day}", f"{y}-{m}", y
+        m_tr = re.search(r"(\d{1,2})[./-](\d{1,2})[./-](\d{4})", s)
+        if m_tr:
+            day, m, y = m_tr.group(1).zfill(2), m_tr.group(2).zfill(2), m_tr.group(3)
+            return f"{y}-{m}-{day}", f"{y}-{m}", y
 
-    m_fn = re.search(r"(20\d{2})[-_]?(\d{2})", file_name)
-    if m_fn:
-        y, m = m_fn.group(1), m_fn.group(2)
-        return f"{y}-{m}-01", f"{y}-{m}", y
+        m_ym = re.search(r"(20\d{2})[-_]?(\d{2})", s)
+        if m_ym:
+            y, m = m_ym.group(1), m_ym.group(2)
+            if 1 <= int(m) <= 12:
+                return f"{y}-{m}-01", f"{y}-{m}", y
 
-    return d[:10], "Bilinmiyor", "Bilinmiyor"
+    return (raw_date or "")[:10], "Bilinmiyor", "Bilinmiyor"
 
 
 def _extract_main3(code: str) -> str:
@@ -121,124 +125,140 @@ def _extract_main3(code: str) -> str:
 def _extract_company_meta(root: ET.Element, file_name: str) -> tuple[str, str]:
     comp_name = ""
     comp_id = ""
-    name_tags = {
-        "organizationname", "entityname", "partyname", "registrationname",
-        "businessname", "companyname", "accountingentityname",
-    }
-    id_tags = {
-        "organizationidentifier", "entityidentifier", "identifier",
-        "taxid", "vkn", "tckn", "partyidentification",
-    }
 
     for elem in root.iter():
         tag = _local_name(elem.tag)
         txt = (elem.text or "").strip()
         if not txt:
             continue
-        if tag in name_tags and not comp_name and len(txt) > 1:
+        if tag == "organizationidentifier" and not comp_name:
+            # Sayısal değilse kurum unvanıdır
+            if not re.fullmatch(r"[\d\s-]+", txt):
+                comp_name = txt
+            elif not comp_id:
+                comp_id = txt
+        elif tag in ("entityname", "partyname", "registrationname", "businessname", "companyname") and not comp_name:
             comp_name = txt
-        elif tag in id_tags and not comp_id and re.search(r"\d{5,}", txt):
+        elif tag == "identifier" and not comp_id and re.search(r"\d{5,}", txt):
             comp_id = txt
+
+    if not comp_id:
+        m_vkn = re.match(r"^(\d{10,11})[-_]", file_name.split("/")[-1])
+        if m_vkn:
+            comp_id = m_vkn.group(1)
 
     if not comp_name:
         base = file_name.split("/")[-1].rsplit(".", 1)[0]
-        base = re.sub(r"[-_]?yevmiye[-_]?20\d{2}[-_]?\d{0,2}", "", base, flags=re.I).strip("_- ")
         comp_name = base or "e-Defter İşletmesi"
 
     return comp_name, comp_id or "-"
 
 
+def _extract_doc_period_fallback(root: ET.Element) -> str:
+    for elem in root.iter():
+        tag = _local_name(elem.tag)
+        txt = (elem.text or "").strip()
+        if tag in ("periodcoveredstart", "fiscalyearstart") and len(txt) >= 7:
+            return txt[:7]
+    return ""
+
+
 def _parse_xml(raw_bytes: bytes, file_name: str, file_hash: str) -> tuple[str, str, list[tuple[Any, ...]]]:
     root = ET.fromstring(raw_bytes)
     comp_name, comp_id = _extract_company_meta(root, file_name)
+    doc_ym = _extract_doc_period_fallback(root)
     rows: list[tuple[Any, ...]] = []
 
     headers = [el for el in root.iter() if _local_name(el.tag) in ("entryheader", "journalentry", "entry")]
 
-    if headers:
-        for header in headers:
-            entry_no = ""
-            entry_date = ""
-            header_desc = ""
-            details: list[ET.Element] = []
+    for header in headers:
+        entry_no = ""
+        entry_date = ""
+        header_desc = ""
+        details: list[ET.Element] = []
 
-            for elem in header.iter():
-                tag = _local_name(elem.tag)
-                txt = (elem.text or "").strip()
-                if tag in ("entrynumber", "entrynumbercounter", "journalnumber", "id") and txt and not entry_no:
-                    entry_no = txt
-                elif tag in ("entereddate", "postingdate", "issuedate", "date") and txt and not entry_date:
-                    entry_date = txt
-                elif tag in ("entrycomment", "description", "comment", "note") and txt and not header_desc:
-                    header_desc = txt
-                elif tag in ("entrydetail", "lineitem", "detail"):
-                    details.append(elem)
+        for child in list(header):
+            tag = _local_name(child.tag)
+            txt = (child.text or "").strip()
+            if tag in ("entrynumber", "entrynumbercounter", "journalnumber") and txt and not entry_no:
+                entry_no = txt
+            elif tag in ("entereddate", "postingdate", "issuedate", "date") and txt and not entry_date:
+                entry_date = txt
+            elif tag in ("entrycomment", "description", "comment") and txt and not header_desc:
+                header_desc = txt
+            elif tag in ("entrydetail", "lineitem", "detail"):
+                details.append(child)
 
-            iso_date, ym, yr = _normalize_date_and_period(entry_date, file_name)
-            detail_targets = details if details else [header]
+        iso_date, ym, yr = _normalize_date_and_period(entry_date, doc_ym, file_name)
 
-            for det in detail_targets:
-                acc_main, acc_sub = "", ""
-                acc_main_name, acc_sub_name = "", ""
-                dc = ""
-                amt = 0.0
-                debit_val = 0.0
-                credit_val = 0.0
-                line_desc = ""
+        for det in details:
+            acc_main, acc_sub = "", ""
+            acc_main_name, acc_sub_name = "", ""
+            dc = ""
+            amt = 0.0
+            debit_val = 0.0
+            credit_val = 0.0
+            line_desc = ""
+            det_date = entry_date
 
-                for ch in det.iter():
-                    tag = _local_name(ch.tag)
-                    txt = (ch.text or "").strip()
-                    if tag in ("accountmainid", "mainaccountcode", "accountid") and txt and not acc_main:
-                        acc_main = txt
-                    elif tag in ("accountsubid", "subaccountcode", "accountcode") and txt and not acc_sub:
-                        acc_sub = txt
-                    elif tag in ("accountmaindescription", "mainaccountname") and txt and not acc_main_name:
-                        acc_main_name = txt
-                    elif tag in ("accountsubdescription", "subaccountname", "accountname") and txt and not acc_sub_name:
-                        acc_sub_name = txt
-                    elif tag in ("debitcreditcode", "drcr", "side", "debitcredit") and txt:
-                        dc = txt.upper()
-                    elif tag in ("debitamount", "borc", "borç") and txt:
-                        debit_val += _parse_amount(txt)
-                    elif tag in ("creditamount", "alacak") and txt:
-                        credit_val += _parse_amount(txt)
-                    elif tag in ("amount", "value") and txt:
-                        amt = _parse_amount(txt)
-                    elif tag in ("detailcomment", "lineexplanation", "description", "comment") and txt and not line_desc:
-                        line_desc = txt
+            for ch in det.iter():
+                tag = _local_name(ch.tag)
+                txt = (ch.text or "").strip()
+                if not txt:
+                    continue
+                if tag == "accountmainid" and not acc_main:
+                    acc_main = txt
+                elif tag == "accountsubid" and not acc_sub:
+                    acc_sub = txt
+                elif tag == "accountmaindescription" and not acc_main_name:
+                    acc_main_name = txt
+                elif tag == "accountsubdescription" and not acc_sub_name:
+                    acc_sub_name = txt
+                elif tag in ("debitcreditcode", "drcr", "side") and not dc:
+                    dc = txt.upper()
+                elif tag in ("debitamount", "borc", "borç"):
+                    debit_val += _parse_amount(txt)
+                elif tag in ("creditamount", "alacak"):
+                    credit_val += _parse_amount(txt)
+                elif tag == "amount":
+                    amt = _parse_amount(txt)
+                elif tag in ("detailcomment", "lineexplanation") and not line_desc:
+                    line_desc = txt
+                elif tag == "postingdate" and not det_date:
+                    det_date = txt
 
-                full_code = acc_sub or acc_main
-                full_name = acc_sub_name or acc_main_name
-                main_code = _extract_main3(acc_main or full_code)
-                main_name = acc_main_name or full_name
-                desc = line_desc or header_desc
+            d_iso, d_ym, d_yr = _normalize_date_and_period(det_date, ym if ym != "Bilinmiyor" else doc_ym, file_name)
+            full_code = acc_sub or acc_main
+            full_name = acc_sub_name or acc_main_name
+            main_code = _extract_main3(acc_main or full_code)
+            main_name = acc_main_name or full_name
+            desc = line_desc or header_desc
 
-                if debit_val > 0 or credit_val > 0:
-                    debit = round(debit_val, 2)
-                    credit = round(credit_val, 2)
-                else:
-                    debit = round(amt, 2) if dc in ("D", "DEBIT", "B", "BORC", "BORÇ") else 0.0
-                    credit = round(amt, 2) if dc in ("C", "CREDIT", "A", "ALACAK") else 0.0
+            if debit_val > 0 or credit_val > 0:
+                debit = round(debit_val, 2)
+                credit = round(credit_val, 2)
+            else:
+                debit = round(amt, 2) if dc in ("D", "DEBIT", "B", "BORC", "BORÇ") else 0.0
+                credit = round(amt, 2) if dc in ("C", "CREDIT", "A", "ALACAK") else 0.0
 
-                if full_code or debit != 0.0 or credit != 0.0:
-                    rows.append((
-                        file_hash,
-                        file_name,
-                        comp_name,
-                        comp_id,
-                        ym,
-                        yr,
-                        iso_date,
-                        entry_no,
-                        full_code,
-                        full_name,
-                        main_code,
-                        main_name,
-                        desc,
-                        debit,
-                        credit,
-                    ))
+            if full_code or debit != 0.0 or credit != 0.0:
+                rows.append((
+                    file_hash,
+                    file_name,
+                    comp_name,
+                    comp_id,
+                    d_ym,
+                    d_yr,
+                    d_iso,
+                    entry_no,
+                    full_code,
+                    full_name,
+                    main_code,
+                    main_name,
+                    desc,
+                    debit,
+                    credit,
+                ))
 
     return comp_name, comp_id, rows
 
@@ -321,6 +341,13 @@ def ingest_files(uploaded_files: list[Any] | None, db_path: str) -> dict[str, An
     skipped = 0
     errors: list[str] = []
 
+    existing_periods = {
+        r[0]
+        for r in conn.execute(
+            "SELECT DISTINCT period_ym FROM journal_entries WHERE period_ym IS NOT NULL AND period_ym != ''"
+        ).fetchall()
+    }
+
     def process_blob(fname: str, blob: bytes) -> None:
         nonlocal added, skipped
         low = fname.lower()
@@ -344,7 +371,23 @@ def ingest_files(uploaded_files: list[Any] | None, db_path: str) -> dict[str, An
 
         try:
             _, _, rows = _parse_xml(blob, fname, fhash)
-            if rows:
+            if not rows:
+                errors.append(f"Satır bulunamadı ({fname}): XML içinde yevmiye/hesap satırı okunamadı.")
+                return
+
+            filtered_rows: list[tuple[Any, ...]] = []
+            for r in rows:
+                p_ym = r[4]
+                if p_ym not in existing_periods and len(existing_periods) >= MAX_MONTHS:
+                    continue
+                filtered_rows.append(r)
+                if p_ym and p_ym != "Bilinmiyor":
+                    existing_periods.add(p_ym)
+
+            if len(filtered_rows) < len(rows):
+                errors.append(f"Maksimum {MAX_MONTHS} aylık denetim sınırına ulaşıldı; fazla dönem satırları atlandı ({fname}).")
+
+            if filtered_rows:
                 conn.executemany(
                     """
                     INSERT INTO journal_entries
@@ -353,11 +396,9 @@ def ingest_files(uploaded_files: list[Any] | None, db_path: str) -> dict[str, An
                      description, debit, credit)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    rows,
+                    filtered_rows,
                 )
-                added += len(rows)
-            else:
-                errors.append(f"Satır bulunamadı ({fname}): XML içinde yevmiye/hesap etiketi tespit edilmedi.")
+                added += len(filtered_rows)
         except Exception as exc:
             errors.append(f"XML error ({fname}): {exc}")
 
