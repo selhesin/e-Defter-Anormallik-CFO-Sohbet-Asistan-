@@ -43,6 +43,8 @@ def _get_conn(db_path: str) -> sqlite3.Connection:
 def _parse_amount(val: Any) -> float:
     if val is None:
         return 0.0
+    if isinstance(val, (int, float)):
+        return float(val) if pd.notna(val) else 0.0
     s = re.sub(r"[^\d,.-]", "", str(val).strip())
     if not s:
         return 0.0
@@ -54,6 +56,27 @@ def _parse_amount(val: Any) -> float:
         return float(s)
     except ValueError:
         return 0.0
+
+
+def _normalize_date_and_period(raw_date: str, file_name: str) -> tuple[str, str, str]:
+    d = (raw_date or "").strip()
+    m_iso = re.search(r"(\d{4})[-./](\d{1,2})[-./](\d{1,2})", d)
+    if m_iso:
+        y, m, day = m_iso.group(1), m_iso.group(2).zfill(2), m_iso.group(3).zfill(2)
+        return f"{y}-{m}-{day}", f"{y}-{m}", y
+
+    m_tr = re.search(r"(\d{1,2})[./-](\d{1,2})[./-](\d{4})", d)
+    if m_tr:
+        day, m, y = m_tr.group(1).zfill(2), m_tr.group(2).zfill(2), m_tr.group(3)
+        return f"{y}-{m}-{day}", f"{y}-{m}", y
+
+    # Dosya adından YYYYMM veya YYYY-MM yakalama yedeği
+    m_fn = re.search(r"(20\d{2})[-_]?(\d{2})", file_name)
+    if m_fn:
+        y, m = m_fn.group(1), m_fn.group(2)
+        return f"{y}-{m}-01", f"{y}-{m}", y
+
+    return d[:10], "Bilinmiyor", "Bilinmiyor"
 
 
 def _parse_xml(raw_bytes: bytes, file_name: str, file_hash: str) -> list[tuple[Any, ...]]:
@@ -74,15 +97,14 @@ def _parse_xml(raw_bytes: bytes, file_name: str, file_hash: str) -> list[tuple[A
             txt = (elem.text or "").strip()
             if tag in ("entrynumber", "entrynumbercounter") and txt and not entry_no:
                 entry_no = txt
-            elif tag in ("entereddate", "postingdate") and txt and not entry_date:
-                entry_date = txt[:10]
-            elif tag == "entrycomment" and txt and not header_desc:
+            elif tag in ("entereddate", "postingdate", "issuedate", "date") and txt and not entry_date:
+                entry_date = txt
+            elif tag in ("entrycomment", "description") and txt and not header_desc:
                 header_desc = txt
             elif tag == "entrydetail":
                 details.append(elem)
 
-        ym = entry_date[:7] if len(entry_date) >= 7 else "Unknown"
-        yr = entry_date[:4] if len(entry_date) >= 4 else "Unknown"
+        iso_date, ym, yr = _normalize_date_and_period(entry_date, file_name)
 
         for det in details:
             acc_main, acc_sub = "", ""
@@ -102,21 +124,29 @@ def _parse_xml(raw_bytes: bytes, file_name: str, file_hash: str) -> list[tuple[A
                     acc_main_name = txt
                 elif tag == "accountsubdescription" and txt:
                     acc_sub_name = txt
-                elif tag == "debitcreditcode" and txt:
+                elif tag in ("debitcreditcode", "drcr", "side") and txt:
                     dc = txt.upper()
-                elif tag == "amount" and txt:
-                    amt = _parse_amount(txt)
+                elif tag in ("amount", "debitamount", "creditamount") and txt:
+                    val = _parse_amount(txt)
+                    if tag == "debitamount" and val > 0:
+                        dc = "D"
+                        amt = val
+                    elif tag == "creditamount" and val > 0:
+                        dc = "C"
+                        amt = val
+                    elif val != 0:
+                        amt = val
                 elif tag in ("detailcomment", "lineexplanation", "description") and txt and not line_desc:
                     line_desc = txt
 
             code = acc_sub or acc_main
             name = acc_sub_name or acc_main_name
             desc = line_desc or header_desc
-            debit = round(amt, 2) if dc in ("D", "DEBIT", "B", "BORC") else 0.0
+            debit = round(amt, 2) if dc in ("D", "DEBIT", "B", "BORC", "BORÇ") else 0.0
             credit = round(amt, 2) if dc in ("C", "CREDIT", "A", "ALACAK") else 0.0
 
             if code or debit != 0.0 or credit != 0.0:
-                rows.append((file_hash, file_name, ym, yr, entry_date, entry_no, code, name, desc, debit, credit))
+                rows.append((file_hash, file_name, ym, yr, iso_date, entry_no, code, name, desc, debit, credit))
 
     return rows
 
@@ -197,39 +227,41 @@ def get_monthly_summary(db_path: str) -> pd.DataFrame:
     return df
 
 
-def load_journal(db_path: str, year_filter: str = "ALL") -> pd.DataFrame:
+def load_journal(db_path: str, year_filter: str = "ALL", period_filter: str = "ALL") -> pd.DataFrame:
     conn = _get_conn(db_path)
+    clauses = ["1=1"]
+    params: list[Any] = []
+
     if year_filter and year_filter != "ALL":
-        df = pd.read_sql_query(
-            """
-            SELECT
-                period_ym AS Period, period_y AS Year, entry_date AS Date, entry_no AS EntryNo,
-                account_code AS AccountCode, account_name AS AccountName, description AS Description,
-                debit AS Debit, credit AS Credit, ROUND(debit - credit, 2) AS Net
-            FROM journal_entries
-            WHERE period_y = ?
-            ORDER BY entry_date, CAST(entry_no AS INTEGER), id
-            """,
-            conn,
-            params=(year_filter,),
-        )
-    else:
-        df = pd.read_sql_query(
-            """
-            SELECT
-                period_ym AS Period, period_y AS Year, entry_date AS Date, entry_no AS EntryNo,
-                account_code AS AccountCode, account_name AS AccountName, description AS Description,
-                debit AS Debit, credit AS Credit, ROUND(debit - credit, 2) AS Net
-            FROM journal_entries
-            ORDER BY entry_date, CAST(entry_no AS INTEGER), id
-            """,
-            conn,
-        )
+        clauses.append("period_y = ?")
+        params.append(year_filter)
+    if period_filter and period_filter != "ALL":
+        clauses.append("period_ym = ?")
+        params.append(period_filter)
+
+    df = pd.read_sql_query(
+        f"""
+        SELECT
+            period_ym AS Period, period_y AS Year, entry_date AS Date, entry_no AS EntryNo,
+            account_code AS AccountCode, account_name AS AccountName, description AS Description,
+            debit AS Debit, credit AS Credit, ROUND(debit - credit, 2) AS Net
+        FROM journal_entries
+        WHERE {' AND '.join(clauses)}
+        ORDER BY period_ym, entry_date, CAST(entry_no AS INTEGER), id
+        """,
+        conn,
+        params=params,
+    )
     conn.close()
     return df
 
 
-def query_account_or_text(db_path: str, query: str, year_filter: str = "ALL") -> tuple[pd.DataFrame, pd.DataFrame]:
+def query_account_or_text(
+    db_path: str,
+    query: str,
+    year_filter: str = "ALL",
+    period_filter: str = "ALL",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     conn = _get_conn(db_path)
     codes = re.findall(r"\b\d{2,6}\b", query or "")
     low = (query or "").lower()
@@ -247,12 +279,19 @@ def query_account_or_text(db_path: str, query: str, year_filter: str = "ALL") ->
 
     clauses: list[str] = []
     params: list[Any] = []
-    year_sql = " AND period_y = ?" if (year_filter and year_filter != "ALL") else ""
-    year_params = [year_filter] if year_sql else []
+    extra_sql = ""
+    extra_params: list[Any] = []
+
+    if year_filter and year_filter != "ALL":
+        extra_sql += " AND period_y = ?"
+        extra_params.append(year_filter)
+    if period_filter and period_filter != "ALL":
+        extra_sql += " AND period_ym = ?"
+        extra_params.append(period_filter)
 
     if codes:
-        clauses.append("(" + " OR ".join(["account_code LIKE ?" for _ in codes]) + ")")
-        params.extend([f"{c}%" for c in codes])
+        clauses.append("(" + " OR ".join(["REPLACE(REPLACE(REPLACE(account_code, '.', ''), ' ', ''), '-', '') LIKE ?" for _ in codes]) + ")")
+        params.extend([f"{re.sub(r'\\D', '', c)}%" for c in codes])
 
     ignore_words = {
         "hesap", "kodları", "kodlari", "getir", "göster", "goster", "bakiye", "bakiyesi", "nedir",
@@ -270,10 +309,11 @@ def query_account_or_text(db_path: str, query: str, year_filter: str = "ALL") ->
         conn.close()
         return pd.DataFrame(), pd.DataFrame()
 
-    where_sql = " AND ".join(clauses) + year_sql
+    where_sql = " AND ".join(clauses) + extra_sql
     summary_df = pd.read_sql_query(
         f"""
         SELECT
+            period_ym AS Period,
             account_code AS AccountCode,
             MAX(account_name) AS AccountName,
             COUNT(*) AS TxCount,
@@ -282,11 +322,11 @@ def query_account_or_text(db_path: str, query: str, year_filter: str = "ALL") ->
             ROUND(SUM(debit) - SUM(credit), 2) AS NetBalance
         FROM journal_entries
         WHERE {where_sql}
-        GROUP BY account_code
-        ORDER BY account_code
+        GROUP BY period_ym, account_code
+        ORDER BY period_ym, account_code
         """,
         conn,
-        params=params + year_params,
+        params=params + extra_params,
     )
     detail_df = pd.read_sql_query(
         f"""
@@ -296,48 +336,61 @@ def query_account_or_text(db_path: str, query: str, year_filter: str = "ALL") ->
             debit AS Debit, credit AS Credit, ROUND(debit - credit, 2) AS Net
         FROM journal_entries
         WHERE {where_sql}
-        ORDER BY entry_date, CAST(entry_no AS INTEGER), id
+        ORDER BY period_ym, entry_date, CAST(entry_no AS INTEGER), id
         LIMIT 250
         """,
         conn,
-        params=params + year_params,
+        params=params + extra_params,
     )
     conn.close()
     return summary_df, detail_df
 
 
-def compare_years(db_path: str) -> pd.DataFrame:
+def compare_years_and_months(db_path: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    1) Yıl bazında (Year) ana hesap karşılaştırması
+    2) Yıl içindeki her ayı (Period: YYYY-MM) ayrı kolon/satır olarak kıyaslayan dönem tablosu
+    """
     conn = _get_conn(db_path)
     df = pd.read_sql_query(
         """
         SELECT
             period_y AS Year,
-            SUBSTR(TRIM(account_code), 1, 3) AS MainAccount,
+            period_ym AS Period,
+            SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3) AS MainAccount,
             MAX(account_name) AS AccountName,
             ROUND(SUM(debit) - SUM(credit), 2) AS NetBalance
         FROM journal_entries
-        WHERE LENGTH(TRIM(account_code)) >= 3
-        GROUP BY period_y, SUBSTR(TRIM(account_code), 1, 3)
+        WHERE LENGTH(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', '')) >= 3
+        GROUP BY period_y, period_ym, MainAccount
+        ORDER BY period_ym, MainAccount
         """,
         conn,
     )
     conn.close()
     if df.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame()
 
-    piv = df.pivot_table(
+    yr_piv = df.pivot_table(
         index=["MainAccount", "AccountName"],
         columns="Year",
         values="NetBalance",
         aggfunc="sum",
         fill_value=0.0,
     ).reset_index()
-
-    yrs = [c for c in piv.columns if c not in ("MainAccount", "AccountName")]
+    yrs = sorted([c for c in yr_piv.columns if c not in ("MainAccount", "AccountName")])
     if len(yrs) >= 2:
-        y_prev, y_curr = sorted(yrs)[-2], sorted(yrs)[-1]
-        piv[f"Delta_{y_curr}_{y_prev}"] = (piv[y_curr] - piv[y_prev]).round(2)
-    return piv
+        yr_piv[f"Delta_{yrs[-1]}_{yrs[-2]}"] = (yr_piv[yrs[-1]] - yr_piv[yrs[-2]]).round(2)
+
+    mo_piv = df.pivot_table(
+        index=["MainAccount", "AccountName"],
+        columns="Period",
+        values="NetBalance",
+        aggfunc="sum",
+        fill_value=0.0,
+    ).reset_index()
+
+    return yr_piv, mo_piv
 
 
 def clear_db(db_path: str) -> None:
