@@ -12,6 +12,7 @@ from .cfo_audit_engine import (
 from .db_engine import (
     clear_db,
     compare_years_and_months,
+    get_company_card,
     get_monthly_summary,
     ingest_files,
     load_journal,
@@ -30,6 +31,7 @@ __all__ = [
     "build_cfo_response",
     "export_excel_bytes",
     "ingest_files",
+    "get_company_card",
     "get_monthly_summary",
     "load_journal",
     "query_by_entry_no",
