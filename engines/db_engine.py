@@ -35,6 +35,12 @@ def _get_conn(db_path: str) -> sqlite3.Connection:
         )
         """
     )
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(journal_entries)").fetchall()]
+    if "main_code" not in cols:
+        conn.execute("ALTER TABLE journal_entries ADD COLUMN main_code TEXT DEFAULT ''")
+    if "main_name" not in cols:
+        conn.execute("ALTER TABLE journal_entries ADD COLUMN main_name TEXT DEFAULT ''")
+
     conn.execute("CREATE INDEX IF NOT EXISTS idx_je_acc ON journal_entries(account_code)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_je_main ON journal_entries(main_code)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_je_ym ON journal_entries(period_ym)")
@@ -147,7 +153,6 @@ def _parse_xml(raw_bytes: bytes, file_name: str, file_hash: str) -> list[tuple[A
                 elif tag in ("detailcomment", "lineexplanation", "description") and txt and not line_desc:
                     line_desc = txt
 
-            # Alt kırılım varsa koru (örn. 120.01.005), yoksa ana kodu kullan
             full_code = acc_sub or acc_main
             full_name = acc_sub_name or acc_main_name
             main_code = _extract_main3(acc_main or full_code)
@@ -269,7 +274,11 @@ def load_journal(db_path: str, year_filter: str = "ALL", period_filter: str = "A
         f"""
         SELECT
             period_ym AS Period, period_y AS Year, entry_date AS Date, entry_no AS EntryNo,
-            main_code AS MainCode, main_name AS MainName,
+            CASE
+                WHEN LENGTH(TRIM(main_code)) >= 3 THEN TRIM(main_code)
+                ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
+            END AS MainCode,
+            COALESCE(NULLIF(TRIM(main_name), ''), TRIM(account_name)) AS MainName,
             account_code AS AccountCode, account_name AS AccountName,
             description AS Description, debit AS Debit, credit AS Credit,
             ROUND(debit - credit, 2) AS Net
@@ -290,7 +299,6 @@ def query_by_entry_no(
     year_filter: str = "ALL",
     period_filter: str = "ALL",
 ) -> pd.DataFrame:
-    """Yevmiye kayıt numarasına göre (tek veya virgüllü çoklu) fiş satırlarını getirir."""
     raw = (entry_no_input or "").strip()
     if not raw:
         return pd.DataFrame()
@@ -348,7 +356,6 @@ def query_account_or_text(
     year_filter: str = "ALL",
     period_filter: str = "ALL",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Hem alt kırılımlı hesap koduna (örn. 120, 120.01) hem hesap adına göre arama yapar."""
     raw = (query or "").strip()
     if not raw:
         return pd.DataFrame(), pd.DataFrame()
@@ -356,7 +363,6 @@ def query_account_or_text(
     conn = _get_conn(db_path)
     low = raw.lower()
 
-    # Noktalı/tireli hesap kodlarını (120.01.001) veya düz kodları (120) yakala
     dotted_codes = re.findall(r"\b\d{2,3}(?:[.-]\d{1,6})+\b", raw)
     plain_codes = re.findall(r"\b\d{2,6}\b", raw)
     codes = list(dict.fromkeys(dotted_codes + plain_codes))
@@ -416,7 +422,10 @@ def query_account_or_text(
         SELECT
             period_y AS Year,
             period_ym AS Period,
-            main_code AS MainCode,
+            CASE
+                WHEN LENGTH(TRIM(main_code)) >= 3 THEN TRIM(main_code)
+                ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
+            END AS MainCode,
             account_code AS AccountCode,
             MAX(account_name) AS AccountName,
             COUNT(*) AS TxCount,
@@ -425,7 +434,7 @@ def query_account_or_text(
             ROUND(SUM(debit) - SUM(credit), 2) AS NetBalance
         FROM journal_entries
         WHERE {where_sql}
-        GROUP BY period_y, period_ym, main_code, account_code
+        GROUP BY period_y, period_ym, MainCode, account_code
         ORDER BY period_ym, account_code
         """,
         conn,
@@ -450,25 +459,28 @@ def query_account_or_text(
 
 
 def compare_years_and_months(db_path: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """
-    1) Ana hesap bazında yıllar arası karşılaştırma (tutar farkı + % değişim)
-    2) Alt kırılım (account_code) bazında yıllar arası karşılaştırma
-    3) Ay/Dönem (YYYY-MM) bazında karşılaştırma
-    """
     conn = _get_conn(db_path)
     df = pd.read_sql_query(
         """
         SELECT
             period_y AS Year,
             period_ym AS Period,
-            main_code AS MainAccount,
-            MAX(main_name) AS MainName,
+            CASE
+                WHEN LENGTH(TRIM(main_code)) >= 3 THEN TRIM(main_code)
+                ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
+            END AS MainAccount,
+            MAX(COALESCE(NULLIF(TRIM(main_name), ''), TRIM(account_name))) AS MainName,
             account_code AS SubAccount,
             MAX(account_name) AS SubName,
             ROUND(SUM(debit) - SUM(credit), 2) AS NetBalance
         FROM journal_entries
-        WHERE LENGTH(TRIM(main_code)) >= 3
-        GROUP BY period_y, period_ym, main_code, account_code
+        WHERE LENGTH(
+            CASE
+                WHEN LENGTH(TRIM(main_code)) >= 3 THEN TRIM(main_code)
+                ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
+            END
+        ) >= 3
+        GROUP BY period_y, period_ym, MainAccount, account_code
         ORDER BY period_ym, account_code
         """,
         conn,
@@ -477,7 +489,6 @@ def compare_years_and_months(db_path: str) -> tuple[pd.DataFrame, pd.DataFrame, 
     if df.empty:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
-    # 1. Ana Hesap Yıllar Arası
     yr_main = df.pivot_table(
         index=["MainAccount", "MainName"],
         columns="Year",
@@ -488,14 +499,12 @@ def compare_years_and_months(db_path: str) -> tuple[pd.DataFrame, pd.DataFrame, 
     yrs = sorted([c for c in yr_main.columns if c not in ("MainAccount", "MainName")])
     if len(yrs) >= 2:
         y_prev, y_curr = yrs[-2], yrs[-1]
-        diff = (yr_main[y_curr] - yr_main[y_prev]).round(2)
-        yr_main[f"Fark ({y_curr}-{y_prev})"] = diff
+        yr_main[f"Fark ({y_curr}-{y_prev})"] = (yr_main[y_curr] - yr_main[y_prev]).round(2)
         yr_main["Değişim (%)"] = yr_main.apply(
             lambda r: round(((r[y_curr] - r[y_prev]) / abs(r[y_prev])) * 100.0, 2) if abs(r[y_prev]) > 0.001 else 0.0,
             axis=1,
         )
 
-    # 2. Alt Kırılım Yıllar Arası
     yr_sub = df.pivot_table(
         index=["MainAccount", "SubAccount", "SubName"],
         columns="Year",
@@ -512,7 +521,6 @@ def compare_years_and_months(db_path: str) -> tuple[pd.DataFrame, pd.DataFrame, 
             axis=1,
         )
 
-    # 3. Aylar / Dönemler Arası
     mo_piv = df.pivot_table(
         index=["MainAccount", "MainName"],
         columns="Period",
