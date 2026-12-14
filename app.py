@@ -63,12 +63,13 @@ if "reset_ver" not in st.session_state:
 UI = {
     "TR": {
         "title": "JustThinkFinance | e-Defter Denetim, Firma Kartı & CFO Botu",
-        "subtitle": "Firma Bilgi Kartı • Dinamik Slider • Varlık/Kaynak • Net Satış • Net Kâr • Vergi • Yevmiye & Hesap Arama",
+        "subtitle": "Maks. 24 Ay (Tek Ay / Çoklu Dönem) • Çalıştır Butonu • Firma Kartı • Dinamik Slider • Varlık/Kaynak • Net Satış • Net Kâr • Vergi",
         "clear_chat": "Sohbeti Temizle",
         "reset_all": "Tümünü Temizle",
         "db_file": "SQLite Veritabanı Yolu",
-        "upload_lbl": "e-Defter Yükle (XML / ZIP)",
+        "upload_lbl": "e-Defter Yükle (XML / ZIP — Maks. 24 Ay)",
         "save_btn": "DB'ye Kaydet",
+        "run_btn": "ÇALIŞTIR & ANALİZ ET",
         "year_lbl": "Yıl Filtresi",
         "period_lbl": "Ay / Dönem Filtresi (YYYY-MM)",
         "all_opt": "Tümü",
@@ -86,16 +87,17 @@ UI = {
         "tab_yoy": "4. Dönemler & Kırılımlar",
         "tab_audit": "5. Anormallik & Benford",
         "tab_excel": "6. Excel İndir",
-        "welcome": "Merhaba! e-Defter yüklediğinde **Firma Bilgi Kartı** ve **Dinamik Analiz** otomatik açılır; alttaki slider ile minimum satır tutarını ve vergi oranını anlık değiştirebilirsin.",
+        "welcome": "Merhaba! e-Defter dosyalarını yükleyip **ÇALIŞTIR & ANALİZ ET** butonuna basabilirsin; firma kartı, mali tablolar ve dinamik özet anında açılır.",
     },
     "EN": {
         "title": "JustThinkFinance | e-Defter Audit, Company Card & CFO Bot",
-        "subtitle": "Company Card • Dynamic Slider • Assets/Liab. & Eq. • Net Sales • Net Income • Tax • Search",
+        "subtitle": "Up to 24 Months • Run Button • Company Card • Dynamic Slider • Assets/Liab. & Eq. • Net Sales • Net Income • Tax",
         "clear_chat": "Clear Chat",
         "reset_all": "Reset All",
         "db_file": "SQLite Database Path",
-        "upload_lbl": "Upload e-Defter (XML / ZIP)",
+        "upload_lbl": "Upload e-Defter (XML / ZIP — Max 24 Months)",
         "save_btn": "Save to DB",
+        "run_btn": "RUN & ANALYZE",
         "year_lbl": "Year Filter",
         "period_lbl": "Month / Period Filter (YYYY-MM)",
         "all_opt": "ALL",
@@ -113,7 +115,7 @@ UI = {
         "tab_yoy": "4. Periods & Breakdowns",
         "tab_audit": "5. Anomalies & Benford",
         "tab_excel": "6. Export Excel",
-        "welcome": "Welcome! Uploading e-Defter automatically shows the **Company Card** and **Dynamic Analysis**; adjust sliders anytime for live filtering.",
+        "welcome": "Welcome! Upload e-Defter files and click **RUN & ANALYZE** to populate the company card, financial statements, and dynamic briefing.",
     },
 }
 
@@ -125,6 +127,36 @@ if "chat_log" not in st.session_state:
     st.session_state["chat_log"] = [{"role": "assistant", "content": t["welcome"], "table": None, "table_title": ""}]
 
 rv = st.session_state["reset_ver"]
+
+
+def _run_ingestion_and_briefing(files_to_ingest, target_db: str, active_lang: str) -> None:
+    res = ingest_files(files_to_ingest, target_db)
+    for err in res["errors"]:
+        st.warning(err)
+    st.success(f"+{res['added_rows']:,} | skipped: {res['skipped_files']}")
+
+    j_fresh = load_journal(target_db, year_filter="ALL", period_filter="ALL")
+    s_fresh = get_monthly_summary(target_db)
+    p_fresh = build_statements_and_ratios(j_fresh, lang=active_lang, tax_rate=0.25)
+    a_fresh = detect_ledger_anomalies(j_fresh, p_fresh["mizan"], lang=active_lang)
+
+    dyn_text, dyn_tbl, dyn_title = build_dynamic_upload_analysis(
+        df_j=j_fresh,
+        summary_df=s_fresh,
+        kpis=p_fresh["kpis"],
+        anomalies_df=a_fresh,
+        ratios_df=p_fresh["rasyolar"],
+        yillik_ozet_df=p_fresh["yillik_ozet"],
+        lang=active_lang,
+    )
+    st.session_state["chat_log"].append({
+        "role": "assistant",
+        "content": dyn_text,
+        "table": dyn_tbl,
+        "table_title": dyn_title,
+    })
+    st.rerun()
+
 
 with st.sidebar:
     c1, c2 = st.columns(2)
@@ -141,33 +173,11 @@ with st.sidebar:
         st.rerun()
 
     up_files = st.file_uploader(t["upload_lbl"], type=["xml", "zip"], accept_multiple_files=True, key=f"up_{rv}")
-    if st.button(t["save_btn"], type="primary", use_container_width=True):
-        res = ingest_files(up_files, db_path)
-        for err in res["errors"]:
-            st.warning(err)
-        st.success(f"+{res['added_rows']:,} | skipped: {res['skipped_files']}")
-
-        j_fresh = load_journal(db_path, year_filter="ALL", period_filter="ALL")
-        s_fresh = get_monthly_summary(db_path)
-        p_fresh = build_statements_and_ratios(j_fresh, lang=lang_choice, tax_rate=0.25)
-        a_fresh = detect_ledger_anomalies(j_fresh, p_fresh["mizan"], lang=lang_choice)
-
-        dyn_text, dyn_tbl, dyn_title = build_dynamic_upload_analysis(
-            df_j=j_fresh,
-            summary_df=s_fresh,
-            kpis=p_fresh["kpis"],
-            anomalies_df=a_fresh,
-            ratios_df=p_fresh["rasyolar"],
-            yillik_ozet_df=p_fresh["yillik_ozet"],
-            lang=lang_choice,
-        )
-        st.session_state["chat_log"].append({
-            "role": "assistant",
-            "content": dyn_text,
-            "table": dyn_tbl,
-            "table_title": dyn_title,
-        })
-        st.rerun()
+    b_col1, b_col2 = st.columns(2)
+    if b_col1.button(t["save_btn"], use_container_width=True):
+        _run_ingestion_and_briefing(up_files, db_path, lang_choice)
+    if b_col2.button(t["run_btn"], type="primary", use_container_width=True):
+        _run_ingestion_and_briefing(up_files, db_path, lang_choice)
 
     summary_df = get_monthly_summary(db_path)
     years = [t["all_opt"]] + (sorted(summary_df["Year"].dropna().unique().tolist()) if not summary_df.empty else [])
@@ -214,22 +224,26 @@ with st.sidebar:
 
 st.markdown(f'<div class="jtf-hero"><h2>{t["title"]}</h2><p>{t["subtitle"]}</p></div>', unsafe_allow_html=True)
 
-# Firma Bilgi Kartı
-comp_card = get_company_card(db_path)
-if comp_card["total_lines"] > 0:
-    st.markdown(
-        f"""
-        <div class="jtf-company-card">
-            <strong>{'FİRMA BİLGİ KARTI' if lang_choice == 'TR' else 'COMPANY INFO CARD'}:</strong>
-            {comp_card['company_name']}  | 
-            <strong>{'VKN/No' if lang_choice == 'TR' else 'ID'}:</strong> {comp_card['company_id']}  | 
-            <strong>{'Yıllar' if lang_choice == 'TR' else 'Years'}:</strong> {', '.join(comp_card['years']) or '-'}  | 
-            <strong>{'Dönemler' if lang_choice == 'TR' else 'Periods'}:</strong> {', '.join(comp_card['periods']) or '-'}  | 
-            <strong>{'Satır' if lang_choice == 'TR' else 'Lines'}:</strong> {comp_card['total_lines']:,}
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+# Üstte de hızlı ÇALIŞTIR & ANALİZ ET aksiyon çubuğu
+act_left, act_right = st.columns([3, 1])
+with act_left:
+    comp_card = get_company_card(db_path)
+    if comp_card["total_lines"] > 0:
+        st.markdown(
+            f"""
+            <div class="jtf-company-card">
+                <strong>{'FİRMA BİLGİ KARTI' if lang_choice == 'TR' else 'COMPANY INFO CARD'}:</strong>
+                {comp_card['company_name']}  | 
+                <strong>{'VKN/No' if lang_choice == 'TR' else 'ID'}:</strong> {comp_card['company_id']}  | 
+                <strong>{'Dönemler' if lang_choice == 'TR' else 'Periods'}:</strong> {', '.join(comp_card['periods']) or '-'} ({len(comp_card['periods'])}/24 ay)  | 
+                <strong>{'Satır' if lang_choice == 'TR' else 'Lines'}:</strong> {comp_card['total_lines']:,}
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+with act_right:
+    if st.button(t["run_btn"], type="primary", use_container_width=True, key=f"top_run_{rv}"):
+        _run_ingestion_and_briefing(up_files, db_path, lang_choice)
 
 journal_df = load_journal(db_path, year_filter=sel_year, period_filter=sel_period)
 if not journal_df.empty and min_line_amt > 0:
