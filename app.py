@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import pandas as pd
 import streamlit as st
 
@@ -63,7 +64,7 @@ if "reset_ver" not in st.session_state:
 UI = {
     "TR": {
         "title": "JustThinkFinance | Hızlı e-Defter Denetim, Firma Kartı & CFO Botu",
-        "subtitle": "Önbellekli Hızlı Motor • 1–24 Ay Esnek Yükleme • Varlık & Kaynak • Mali Tablolar • Yevmiye & Hesap Arama",
+        "subtitle": "Düşük RAM Akışlı XML Motor • 1–24 Ay Esnek Yükleme • Varlık & Kaynak • Mali Tablolar",
         "clear_chat": "Sohbeti Temizle",
         "reset_all": "Temizle (Firma + DB)",
         "db_file": "SQLite Veritabanı Yolu",
@@ -87,11 +88,11 @@ UI = {
         "tab_yoy": "4. Dönemler & Kırılımlar",
         "tab_audit": "5. Anormallik & Benford",
         "tab_excel": "6. Excel İndir",
-        "welcome": "Merhaba! e-Defter dosyalarını yükleyip **ÇALIŞTIR & ANALİZ ET** butonuna basabilirsin; önbellekli motor sayesinde hızlı çalışır.",
+        "welcome": "Merhaba! e-Defter dosyalarını seçip **ÇALIŞTIR & ANALİZ ET** butonuna bas; akışlı XML motoru düşük bellekle hızlıca analiz eder.",
     },
     "EN": {
         "title": "JustThinkFinance | Fast e-Defter Audit, Company Card & CFO Bot",
-        "subtitle": "Cached Fast Engine • 1–24 Months Upload • Assets & Liab./Eq. • Financial Statements • Search",
+        "subtitle": "Low-RAM Streaming XML Engine • 1–24 Months Upload • Assets & Liab./Eq. • Financial Statements",
         "clear_chat": "Clear Chat",
         "reset_all": "Clear (Company + DB)",
         "db_file": "SQLite Database Path",
@@ -115,12 +116,12 @@ UI = {
         "tab_yoy": "4. Periods & Breakdowns",
         "tab_audit": "5. Anomalies & Benford",
         "tab_excel": "6. Export Excel",
-        "welcome": "Welcome! Upload e-Defter files and click **RUN & ANALYZE** for fast cached analysis.",
+        "welcome": "Welcome! Select e-Defter files and click **RUN & ANALYZE** for low-memory streaming analysis.",
     },
 }
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=3)
 def _cached_analysis_pack(
     db_path: str,
     cache_sig: int,
@@ -137,8 +138,11 @@ def _cached_analysis_pack(
     anomalies = detect_ledger_anomalies(j_df, pack["mizan"], lang=lang)
     yr_main, yr_sub, mo_comp = compare_years_and_months(db_path)
     benford = analyze_benford(j_df, lang=lang)
+    line_cnt = len(j_df)
+    del j_df
+    gc.collect()
     return {
-        "line_count": len(j_df),
+        "line_count": line_cnt,
         "pack": pack,
         "anomalies": anomalies,
         "yr_main": yr_main,
@@ -161,6 +165,7 @@ rv = st.session_state["reset_ver"]
 def _clear_everything(target_db: str) -> None:
     clear_db(target_db)
     st.cache_data.clear()
+    gc.collect()
     st.session_state["reset_ver"] = st.session_state.get("reset_ver", 0) + 1
     st.session_state["chat_log"] = [{
         "role": "assistant",
@@ -172,8 +177,11 @@ def _clear_everything(target_db: str) -> None:
 
 
 def _run_ingestion_and_briefing(files_to_ingest, target_db: str, active_lang: str) -> None:
-    res = ingest_files(files_to_ingest, target_db)
-    st.cache_data.clear()
+    with st.spinner("e-Defter işleniyor..." if active_lang == "TR" else "Parsing e-Defter..."):
+        res = ingest_files(files_to_ingest, target_db)
+        st.cache_data.clear()
+        gc.collect()
+
     for err in res["errors"]:
         st.warning(err)
     st.success(f"+{res['added_rows']:,} | skipped: {res['skipped_files']}")
@@ -195,32 +203,35 @@ def _run_ingestion_and_briefing(files_to_ingest, target_db: str, active_lang: st
     if dyn_tbl is not None and not dyn_tbl.empty:
         dyn_tbl = dyn_tbl.head(20)
 
+    del j_fresh
+    gc.collect()
+
     st.session_state["chat_log"].append({
         "role": "assistant",
         "content": dyn_text,
         "table": dyn_tbl,
         "table_title": dyn_title,
     })
-    st.session_state["chat_log"] = st.session_state["chat_log"][-12:]
+    st.session_state["chat_log"] = st.session_state["chat_log"][-8:]
     st.rerun()
 
 
 with st.sidebar:
     c1, c2 = st.columns(2)
-    if c1.button(t["clear_chat"], use_container_width=True):
+    if c1.button(t["clear_chat"], width="stretch"):
         st.session_state["chat_log"] = [{"role": "assistant", "content": t["welcome"], "table": None, "table_title": ""}]
         st.rerun()
 
     db_path = st.text_input(t["db_file"], value="data/edefter_24ay.db", key=f"db_{rv}")
 
-    if c2.button(t["reset_all"], type="secondary", use_container_width=True):
+    if c2.button(t["reset_all"], type="secondary", width="stretch"):
         _clear_everything(db_path)
 
     up_files = st.file_uploader(t["upload_lbl"], type=["xml", "zip"], accept_multiple_files=True, key=f"up_{rv}")
     b_col1, b_col2 = st.columns(2)
-    if b_col1.button(t["save_btn"], use_container_width=True):
+    if b_col1.button(t["save_btn"], width="stretch"):
         _run_ingestion_and_briefing(up_files, db_path, lang_choice)
-    if b_col2.button(t["run_btn"], type="primary", use_container_width=True):
+    if b_col2.button(t["run_btn"], type="primary", width="stretch"):
         _run_ingestion_and_briefing(up_files, db_path, lang_choice)
 
     summary_df = get_monthly_summary(db_path)
@@ -250,7 +261,7 @@ with st.sidebar:
 
     if not summary_df.empty:
         with st.expander("Yüklü Dönemler (Ondalıklı)" if lang_choice == "TR" else "Loaded Periods"):
-            st.dataframe(format_df_decimals(summary_df), use_container_width=True, hide_index=True)
+            st.dataframe(format_df_decimals(summary_df), width="stretch", hide_index=True)
 
 st.markdown(f'<div class="jtf-hero"><h2>{t["title"]}</h2><p>{t["subtitle"]}</p></div>', unsafe_allow_html=True)
 
@@ -271,7 +282,7 @@ with act_left:
             unsafe_allow_html=True,
         )
 with act_right:
-    if st.button(t["run_btn"], type="primary", use_container_width=True, key=f"top_run_{rv}"):
+    if st.button(t["run_btn"], type="primary", width="stretch", key=f"top_run_{rv}"):
         _run_ingestion_and_briefing(up_files, db_path, lang_choice)
 
 cache_sig = int(comp_card["total_lines"])
@@ -313,88 +324,88 @@ triggered_q: str | None = None
 
 with tab1:
     b_q1, b_q2, b_q3, b_q4, b_q5 = st.columns(5)
-    if b_q1.button("Varlık & Kaynak" if lang_choice == "TR" else "Assets & Liab.", use_container_width=True):
+    if b_q1.button("Varlık & Kaynak" if lang_choice == "TR" else "Assets & Liab.", width="stretch"):
         triggered_q = "varlık ve kaynak tutarları mali tablo" if lang_choice == "TR" else "assets and liabilities financial statement"
-    if b_q2.button("120 Alıcılar" if lang_choice == "TR" else "120 Receivables", use_container_width=True):
+    if b_q2.button("120 Alıcılar" if lang_choice == "TR" else "120 Receivables", width="stretch"):
         triggered_q = "120 alıcılar" if lang_choice == "TR" else "120 receivables"
-    if b_q3.button("Dönem Özeti" if lang_choice == "TR" else "Period Summary", use_container_width=True):
+    if b_q3.button("Dönem Özeti" if lang_choice == "TR" else "Period Summary", width="stretch"):
         triggered_q = "yıl ve dönem özeti" if lang_choice == "TR" else "year and period summary"
-    if b_q4.button("Alacak Devir Hızı" if lang_choice == "TR" else "AR Turnover", use_container_width=True):
+    if b_q4.button("Alacak Devir Hızı" if lang_choice == "TR" else "AR Turnover", width="stretch"):
         triggered_q = "alacak devir hızı ve cari oran" if lang_choice == "TR" else "receivables turnover and current ratio"
-    if b_q5.button("Benford Analizi" if lang_choice == "TR" else "Benford Check", use_container_width=True):
+    if b_q5.button("Benford Analizi" if lang_choice == "TR" else "Benford Check", width="stretch"):
         triggered_q = "benford analizi" if lang_choice == "TR" else "benford analysis"
 
-    for m in st.session_state["chat_log"][-10:]:
+    for m in st.session_state["chat_log"][-8:]:
         with st.chat_message(m["role"]):
             st.markdown(m["content"])
             tbl = m.get("table")
             if isinstance(tbl, pd.DataFrame) and not tbl.empty:
                 if m.get("table_title"):
                     st.caption(m["table_title"])
-                st.dataframe(tbl.head(30), use_container_width=True, hide_index=True)
+                st.dataframe(tbl.head(25), width="stretch", hide_index=True)
 
 with tab2:
     c_act, c_pas = st.columns(2)
     with c_act:
         st.markdown("**VARLIK / AKTİF (1xx + 2xx)**" if lang_choice == "TR" else "**ASSETS (1xx + 2xx)**")
-        st.dataframe(format_df_decimals(aktif_df), use_container_width=True, hide_index=True)
+        st.dataframe(format_df_decimals(aktif_df), width="stretch", hide_index=True)
     with c_pas:
         st.markdown("**KAYNAK / PASİF (3xx + 4xx + 5xx + Net Kâr)**" if lang_choice == "TR" else "**LIABILITIES & EQUITY**")
-        st.dataframe(format_df_decimals(pasif_df), use_container_width=True, hide_index=True)
+        st.dataframe(format_df_decimals(pasif_df), width="stretch", hide_index=True)
 
     c_b, c_g = st.columns(2)
     with c_b:
         st.markdown("**Bilanço**" if lang_choice == "TR" else "**Balance Sheet**")
-        st.dataframe(format_df_decimals(bilanco_df), use_container_width=True, hide_index=True)
+        st.dataframe(format_df_decimals(bilanco_df), width="stretch", hide_index=True)
     with c_g:
         st.markdown("**Gelir Tablosu (Net Satış, Net Kâr & Vergi)**" if lang_choice == "TR" else "**Income Statement**")
-        st.dataframe(format_df_decimals(gelir_df), use_container_width=True, hide_index=True)
+        st.dataframe(format_df_decimals(gelir_df), width="stretch", hide_index=True)
 
     st.markdown("**Rasyolar & Alacak Devir Hızı**" if lang_choice == "TR" else "**Ratios & Receivables Turnover**")
-    st.dataframe(ratios_df, use_container_width=True, hide_index=True)
+    st.dataframe(ratios_df, width="stretch", hide_index=True)
 
     with st.expander("Ana Mizan (100-799)" if lang_choice == "TR" else "Main Trial Balance", expanded=False):
-        st.dataframe(format_df_decimals(mizan_df), use_container_width=True, hide_index=True)
+        st.dataframe(format_df_decimals(mizan_df), width="stretch", hide_index=True)
 
 with tab3:
     col_acc, col_yev = st.columns(2)
     with col_acc:
         acc_query_input = st.text_input(
-            "Hesap Kodu veya Adı (120, 120.01, Alıcılar, 600, 770)" if lang_choice == "TR" else "Account Code or Name",
+            "Hesap Kodu veya Adı (120, 120 0003, Alıcılar, 600, 770)" if lang_choice == "TR" else "Account Code or Name",
             key=f"inp_acc_{rv}",
         )
-        btn_acc = st.button("Hesabı Getir" if lang_choice == "TR" else "Fetch Account", type="primary", key=f"btn_acc_{rv}", use_container_width=True)
+        btn_acc = st.button("Hesabı Getir" if lang_choice == "TR" else "Fetch Account", type="primary", key=f"btn_acc_{rv}", width="stretch")
     with col_yev:
         yev_no_input = st.text_input(
-            "Yevmiye Madde No (Örn: 125 veya 125, 126)" if lang_choice == "TR" else "Journal Entry No",
+            "Yevmiye Madde No (Örn: 1 veya 000000001)" if lang_choice == "TR" else "Journal Entry No",
             key=f"inp_yev_{rv}",
         )
-        btn_yev = st.button("Yevmiye Fişini Getir" if lang_choice == "TR" else "Fetch Journal Entry", type="primary", key=f"btn_yev_{rv}", use_container_width=True)
+        btn_yev = st.button("Yevmiye Fişini Getir" if lang_choice == "TR" else "Fetch Journal Entry", type="primary", key=f"btn_yev_{rv}", width="stretch")
 
     if btn_acc or acc_query_input.strip():
         ozet_acc, detay_acc = query_account_or_text(db_path, acc_query_input, year_filter=sel_year, period_filter=sel_period)
         if not ozet_acc.empty:
-            st.dataframe(format_df_decimals(ozet_acc.head(200)), use_container_width=True, hide_index=True)
+            st.dataframe(format_df_decimals(ozet_acc.head(150)), width="stretch", hide_index=True)
             with st.expander("Hareket Detayı (İlk 100 Satır)" if lang_choice == "TR" else "Entry Lines (Top 100)", expanded=False):
-                st.dataframe(format_df_decimals(detay_acc.head(100)), use_container_width=True, hide_index=True)
+                st.dataframe(format_df_decimals(detay_acc.head(100)), width="stretch", hide_index=True)
 
     if btn_yev or yev_no_input.strip():
         yev_df = query_by_entry_no(db_path, yev_no_input, year_filter=sel_year, period_filter=sel_period)
         if not yev_df.empty:
-            st.dataframe(format_df_decimals(yev_df.head(200)), use_container_width=True, hide_index=True)
+            st.dataframe(format_df_decimals(yev_df.head(150)), width="stretch", hide_index=True)
 
 with tab4:
     st.markdown(generate_year_comparison_commentary(yillik_ozet_df, lang=lang_choice))
-    st.dataframe(format_df_decimals(yillik_ozet_df), use_container_width=True, hide_index=True)
-    st.dataframe(format_df_decimals(donem_ozeti_df), use_container_width=True, hide_index=True)
+    st.dataframe(format_df_decimals(yillik_ozet_df), width="stretch", hide_index=True)
+    st.dataframe(format_df_decimals(donem_ozeti_df), width="stretch", hide_index=True)
     with st.expander("Yıllar Arası Ana & Alt Kırılım Pivotları" if lang_choice == "TR" else "YoY Main & Sub Pivots", expanded=False):
-        st.dataframe(format_df_decimals(yr_main_df.head(150)), use_container_width=True, hide_index=True)
-        st.dataframe(format_df_decimals(yr_sub_df.head(150)), use_container_width=True, hide_index=True)
-        st.dataframe(format_df_decimals(alt_mizan_df.head(150)), use_container_width=True, hide_index=True)
+        st.dataframe(format_df_decimals(yr_main_df.head(120)), width="stretch", hide_index=True)
+        st.dataframe(format_df_decimals(yr_sub_df.head(120)), width="stretch", hide_index=True)
+        st.dataframe(format_df_decimals(alt_mizan_df.head(120)), width="stretch", hide_index=True)
 
 with tab5:
-    st.dataframe(anomalies_df, use_container_width=True, hide_index=True)
-    st.dataframe(format_df_decimals(benford_df), use_container_width=True, hide_index=True)
+    st.dataframe(anomalies_df, width="stretch", hide_index=True)
+    st.dataframe(format_df_decimals(benford_df), width="stretch", hide_index=True)
 
 with tab6:
     xlsx_data = export_excel_bytes(
@@ -419,9 +430,9 @@ with tab6:
     )
 
 typed_q = st.chat_input(
-    "Örn: 'varlık ve kaynak', '120.01', 'dönem özeti', 'alacak devir hızı'..."
+    "Örn: 'varlık ve kaynak', '120', 'dönem özeti', 'alacak devir hızı'..."
     if lang_choice == "TR"
-    else "E.g. 'assets and liabilities', '120.01', 'period summary', 'ar turnover'..."
+    else "E.g. 'assets and liabilities', '120', 'period summary', 'ar turnover'..."
 )
 active_q = typed_q or triggered_q
 
@@ -445,12 +456,12 @@ if active_q:
         gelir_df=gelir_df,
         kpis=kpis,
     )
-    tbl_out = resp["table"].head(30) if isinstance(resp["table"], pd.DataFrame) and not resp["table"].empty else resp["table"]
+    tbl_out = resp["table"].head(25) if isinstance(resp["table"], pd.DataFrame) and not resp["table"].empty else resp["table"]
     st.session_state["chat_log"].append({
         "role": "assistant",
         "content": resp["text"],
         "table": tbl_out,
         "table_title": resp["table_title"],
     })
-    st.session_state["chat_log"] = st.session_state["chat_log"][-12:]
+    st.session_state["chat_log"] = st.session_state["chat_log"][-8:]
     st.rerun()
