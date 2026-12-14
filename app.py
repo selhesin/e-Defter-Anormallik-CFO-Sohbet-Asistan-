@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
 from engines import (
@@ -232,10 +233,11 @@ with tab1:
     for m in st.session_state["chat_log"]:
         with st.chat_message(m["role"]):
             st.markdown(m["content"])
-            if m.get("table") is not None and not m["table"].empty:
+            tbl = m.get("table")
+            if isinstance(tbl, pd.DataFrame) and not tbl.empty:
                 if m.get("table_title"):
                     st.caption(m["table_title"])
-                st.dataframe(m["table"], use_container_width=True, hide_index=True)
+                st.dataframe(tbl, use_container_width=True, hide_index=True)
 
 with tab2:
     st.subheader("Aktif / Varlık ve Pasif / Kaynak Tabloları (Ondalıklı)" if lang_choice == "TR" else "Active / Assets & Passive / Liabilities & Equity")
