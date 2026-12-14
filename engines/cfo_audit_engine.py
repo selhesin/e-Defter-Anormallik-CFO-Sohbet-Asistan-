@@ -100,7 +100,10 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
     if work.empty:
         return _empty_pack()
 
-    work["EffectiveMainName"] = work["MainName"].where(work["MainName"].astype(str).str.strip() != "", work["AccountName"])
+    work["EffectiveMainName"] = work["MainName"].where(
+        work["MainName"].astype(str).str.strip() != "",
+        work["AccountName"],
+    )
 
     mizan = (
         work.groupby("MainAcc", as_index=False)
@@ -141,7 +144,6 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
         nca = net_by_prefix(mz, ("2",), "D")
         assets = round(ca + nca, 2)
 
-        cash_bank = net_by_prefix(mz, ("10",), "D")
         ar = net_by_prefix(mz, ("12",), "D")
         inv = net_by_prefix(mz, ("15",), "D")
 
@@ -167,7 +169,6 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
         liabilities_equity = round(stl + ltl + eq_prev + net_income, 2)
 
         return {
-            "cash_bank": cash_bank,
             "ar": ar,
             "inv": inv,
             "ca": ca,
@@ -195,22 +196,22 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
         aktif_tablo = pd.DataFrame([
             {"Item": "I. Current Assets (1xx)", "Amount_TL": b["ca"]},
             {"Item": "II. Non-Current Assets (2xx)", "Amount_TL": b["nca"]},
-            {"Item": "TOTAL ASSETS (Aktif / Varlık)", "Amount_TL": b["assets"]},
+            {"Item": "TOTAL ASSETS (Varlık)", "Amount_TL": b["assets"]},
         ])
         pasif_tablo = pd.DataFrame([
             {"Item": "III. Short-Term Liabilities (3xx)", "Amount_TL": b["stl"]},
             {"Item": "IV. Long-Term Liabilities (4xx)", "Amount_TL": b["ltl"]},
             {"Item": "V. Equity (5xx + Net Income)", "Amount_TL": round(b["eq_prev"] + b["net_income"], 2)},
-            {"Item": "TOTAL LIABILITIES & EQUITY (Pasif / Kaynak)", "Amount_TL": b["liabilities_equity"]},
+            {"Item": "TOTAL LIABILITIES & EQUITY (Kaynak)", "Amount_TL": b["liabilities_equity"]},
         ])
         bilanco = pd.DataFrame([
             {"Group": "I. Current Assets (1xx)", "Amount_TL": b["ca"]},
             {"Group": "II. Non-Current Assets (2xx)", "Amount_TL": b["nca"]},
-            {"Group": "TOTAL ASSETS (Varlık / Aktif)", "Amount_TL": b["assets"]},
+            {"Group": "TOTAL ASSETS (Varlık)", "Amount_TL": b["assets"]},
             {"Group": "III. Short-Term Liabilities (3xx)", "Amount_TL": b["stl"]},
             {"Group": "IV. Long-Term Liabilities (4xx)", "Amount_TL": b["ltl"]},
             {"Group": "V. Equity (5xx + Net Income)", "Amount_TL": round(b["eq_prev"] + b["net_income"], 2)},
-            {"Group": "TOTAL LIABILITIES & EQUITY (Kaynak / Pasif)", "Amount_TL": b["liabilities_equity"]},
+            {"Group": "TOTAL LIABILITIES & EQUITY (Kaynak)", "Amount_TL": b["liabilities_equity"]},
         ])
         gelir = pd.DataFrame([
             {"Line": "Gross Sales (60x)", "Amount_TL": b["gross_sales"]},
@@ -227,22 +228,22 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
         aktif_tablo = pd.DataFrame([
             {"Kalem": "I. Dönen Varlıklar (1xx)", "Tutar_TL": b["ca"]},
             {"Kalem": "II. Duran Varlıklar (2xx)", "Tutar_TL": b["nca"]},
-            {"Kalem": "AKTİF / VARLIK TOPLAMI", "Tutar_TL": b["assets"]},
+            {"Kalem": "VARLIK TOPLAMI", "Tutar_TL": b["assets"]},
         ])
         pasif_tablo = pd.DataFrame([
             {"Kalem": "III. Kısa Vadeli Yabancı Kaynaklar (3xx)", "Tutar_TL": b["stl"]},
             {"Kalem": "IV. Uzun Vadeli Yabancı Kaynaklar (4xx)", "Tutar_TL": b["ltl"]},
             {"Kalem": "V. Özkaynaklar (5xx + Net Kâr)", "Tutar_TL": round(b["eq_prev"] + b["net_income"], 2)},
-            {"Kalem": "PASİF / KAYNAK TOPLAMI", "Tutar_TL": b["liabilities_equity"]},
+            {"Kalem": "KAYNAK TOPLAMI", "Tutar_TL": b["liabilities_equity"]},
         ])
         bilanco = pd.DataFrame([
             {"Grup": "I. Dönen Varlıklar (1xx)", "Tutar_TL": b["ca"]},
             {"Grup": "II. Duran Varlıklar (2xx)", "Tutar_TL": b["nca"]},
-            {"Grup": "VARLIK / AKTİF TOPLAMI", "Tutar_TL": b["assets"]},
+            {"Grup": "VARLIK TOPLAMI", "Tutar_TL": b["assets"]},
             {"Grup": "III. Kısa Vadeli Yabancı Kaynaklar (3xx)", "Tutar_TL": b["stl"]},
             {"Grup": "IV. Uzun Vadeli Yabancı Kaynaklar (4xx)", "Tutar_TL": b["ltl"]},
             {"Grup": "V. Özkaynaklar (5xx + Net Kâr)", "Tutar_TL": round(b["eq_prev"] + b["net_income"], 2)},
-            {"Grup": "KAYNAK / PASİF TOPLAMI", "Tutar_TL": b["liabilities_equity"]},
+            {"Grup": "KAYNAK TOPLAMI", "Tutar_TL": b["liabilities_equity"]},
         ])
         gelir = pd.DataFrame([
             {"Kalem": "Brüt Satışlar (60x)", "Tutar_TL": b["gross_sales"]},
@@ -262,8 +263,8 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
         yb = compute_block(ymz)
         yr_rows.append({
             "Year": str(yr),
-            "Varlık (Aktif)" if lang == "TR" else "Assets": yb["assets"],
-            "Kaynak (Pasif)" if lang == "TR" else "Liab_Equity": yb["liabilities_equity"],
+            "Varlık" if lang == "TR" else "Assets": yb["assets"],
+            "Kaynak" if lang == "TR" else "Liab_Equity": yb["liabilities_equity"],
             "Net Satış" if lang == "TR" else "Net_Sales": yb["net_sales"],
             "Net Kâr" if lang == "TR" else "Net_Income": yb["net_income"],
             "Vergi" if lang == "TR" else "Est_Tax": yb["est_tax"],
@@ -277,8 +278,8 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
         period_rows.append({
             "Year": str(yr),
             "Period": str(per),
-            "Varlık (Aktif)" if lang == "TR" else "Assets": pb["assets"],
-            "Kaynak (Pasif)" if lang == "TR" else "Liab_Equity": pb["liabilities_equity"],
+            "Varlık" if lang == "TR" else "Assets": pb["assets"],
+            "Kaynak" if lang == "TR" else "Liab_Equity": pb["liabilities_equity"],
             "Net Satış" if lang == "TR" else "Net_Sales": pb["net_sales"],
             "Net Kâr" if lang == "TR" else "Net_Income": pb["net_income"],
             "Vergi" if lang == "TR" else "Est_Tax": pb["est_tax"],
@@ -325,14 +326,32 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
 
 
 def generate_year_comparison_commentary(yillik_ozet_df: pd.DataFrame, lang: str = "TR") -> str:
-    if yillik_ozet_df is None or not isinstance(yillik_ozet_df, pd.DataFrame) or len(yillik_ozet_df) < 2:
+    if yillik_ozet_df is None or not isinstance(yillik_ozet_df, pd.DataFrame) or yillik_ozet_df.empty:
         return (
-            "Upload at least 2 years of e-Defter files for Year-over-Year comparison."
+            "No period data loaded yet. Upload 1 to 24 months of XML/ZIP files."
             if lang == "EN"
-            else "Yıllar arası karşılaştırmalı analiz için en az 2 farklı yıla ait e-Defter yükleyin."
+            else "Henüz dönem verisi yok. 1 ile 24 ay arasında XML/ZIP yükleyebilirsin."
         )
 
     df = yillik_ozet_df.sort_values("Year").reset_index(drop=True)
+    a_col = "Varlık" if lang == "TR" else "Assets"
+    l_col = "Kaynak" if lang == "TR" else "Liab_Equity"
+    s_col = "Net Satış" if lang == "TR" else "Net_Sales"
+    i_col = "Net Kâr" if lang == "TR" else "Net_Income"
+    t_col = "Vergi" if lang == "TR" else "Est_Tax"
+
+    if len(df) == 1:
+        row = df.iloc[0]
+        yr = row["Year"]
+        return (
+            f"### Dönem Özeti ({yr})\n\n"
+            f"- **Varlık Tutarı:** **{fmt_num(row.get(a_col, 0.0))} TL**\n"
+            f"- **Kaynak Tutarı:** **{fmt_num(row.get(l_col, 0.0))} TL**\n"
+            f"- **Net Satış:** **{fmt_num(row.get(s_col, 0.0))} TL**\n"
+            f"- **Net Kâr:** **{fmt_num(row.get(i_col, 0.0))} TL**\n"
+            f"- **Vergi:** **{fmt_num(row.get(t_col, 0.0))} TL**\n"
+        )
+
     prev, curr = df.iloc[-2], df.iloc[-1]
     y1, y2 = prev["Year"], curr["Year"]
 
@@ -345,16 +364,10 @@ def generate_year_comparison_commentary(yillik_ozet_df: pd.DataFrame, lang: str 
         sign = "+" if diff >= 0 else ""
         return f"**{fmt_num(v1)} TL** → **{fmt_num(v2)} TL** ({sign}{fmt_num(diff)} TL | %{fmt_num(pct)})"
 
-    a_col = "Varlık (Aktif)" if lang == "TR" else "Assets"
-    l_col = "Kaynak (Pasif)" if lang == "TR" else "Liab_Equity"
-    s_col = "Net Satış" if lang == "TR" else "Net_Sales"
-    i_col = "Net Kâr" if lang == "TR" else "Net_Income"
-    t_col = "Vergi" if lang == "TR" else "Est_Tax"
-
     return (
         f"### Yıllar Arası Karşılaştırmalı Analiz ({y1} vs. {y2})\n\n"
-        f"- **Varlık / Aktif:** {delta_str(a_col)}\n"
-        f"- **Kaynak / Pasif:** {delta_str(l_col)}\n"
+        f"- **Varlık Tutarı:** {delta_str(a_col)}\n"
+        f"- **Kaynak Tutarı:** {delta_str(l_col)}\n"
         f"- **Net Satış:** {delta_str(s_col)}\n"
         f"- **Net Kâr:** {delta_str(i_col)}\n"
         f"- **Vergi:** {delta_str(t_col)}\n"
@@ -386,11 +399,11 @@ def build_dynamic_upload_analysis(
     sub_top = sub_top.sort_values("Hacim", ascending=False).head(8).drop(columns=["Hacim"])
 
     text = (
-        f"### Dinamik e-Defter Analizi ({', '.join(years) or '-'} | {', '.join(periods) or '-'})\n"
-        f"- **Satır Sayısı:** **{len(df_j):,}** | **Toplam Borç:** **{fmt_num(df_j['Debit'].sum())} TL** | **Toplam Alacak:** **{fmt_num(df_j['Credit'].sum())} TL**\n"
-        f"- **Varlık / Aktif:** **{fmt_num(kpis['assets'])} TL** → **Kaynak / Pasif:** **{fmt_num(kpis['liabilities_equity'])} TL**\n"
-        f"- **Net Satış:** **{fmt_num(kpis['net_sales'])} TL** → **Net Kâr:** **{fmt_num(kpis['net_income'])} TL** → **Vergi:** **{fmt_num(kpis['est_tax'])} TL**\n"
-        f"- **Cari Oran:** **{fmt_num(kpis['current_ratio'])}** | **Alacak Devir Hızı:** **{fmt_num(kpis['receivables_turnover'])}x** ({fmt_num(kpis['dso_days'])} gün)"
+        f"### Analiz Özeti — Varlık & Kaynak ({len(periods)}/24 Ay: {', '.join(periods) or '-'} | Yıl: {', '.join(years) or '-'})\n"
+        f"- **VARLIK TUTARI:** **{fmt_num(kpis['assets'])} TL**\n"
+        f"- **KAYNAK TUTARI:** **{fmt_num(kpis['liabilities_equity'])} TL**\n"
+        f"- **Net Satış:** **{fmt_num(kpis['net_sales'])} TL** | **Net Kâr:** **{fmt_num(kpis['net_income'])} TL** | **Vergi:** **{fmt_num(kpis['est_tax'])} TL**\n"
+        f"- **Satır Sayısı:** **{len(df_j):,}** | **Cari Oran:** **{fmt_num(kpis['current_ratio'])}** | **Alacak Devir Hızı:** **{fmt_num(kpis['receivables_turnover'])}x**"
     )
     return text, format_df_decimals(sub_top), "En Yüksek Hareketli Alt Kırılımlar (Ondalıklı)"
 
@@ -451,6 +464,7 @@ def build_cfo_response(
     benford_df: pd.DataFrame,
     bilanco_df: pd.DataFrame,
     gelir_df: pd.DataFrame,
+    kpis: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     q = (question or "").lower()
     table: pd.DataFrame | None = None
@@ -461,7 +475,7 @@ def build_cfo_response(
         table_title = "Hesap & Alt Kırılım Özeti (Ondalıklı)"
     elif any(k in q for k in ["mali tablo", "bilanço", "bilanco", "gelir", "aktif", "pasif", "varlık", "varlik", "kaynak"]):
         table = format_df_decimals(bilanco_df)
-        table_title = "Bilanço (Aktif/Varlık & Pasif/Kaynak)"
+        table_title = "Varlık & Kaynak / Bilanço Tablosu"
     elif any(k in q for k in ["anormal", "hata", "bulgu", "ters", "denetim", "risk"]):
         table = anomalies_df
         table_title = "Defter Anormallikleri"
@@ -470,15 +484,25 @@ def build_cfo_response(
         table_title = "Rasyolar & Alacak Devir Hızı"
     elif any(k in q for k in ["ay", "dönem", "donem"]):
         table = format_df_decimals(donem_ozeti_df if (donem_ozeti_df is not None and not donem_ozeti_df.empty) else mo_comp_df.head(40))
-        table_title = "Yıl ve Ay (Dönem) Bazlı Ayrıştırılmış Analiz"
+        table_title = "Dönem / Ay Bazlı Özet"
     elif any(k in q for k in ["yıl", "yil", "önceki", "onceki", "karşılaştır", "karsilastir"]):
         table = format_df_decimals(yr_main_df.head(40) if yr_main_df is not None else pd.DataFrame())
-        table_title = "Yıllar Arası Ana Hesap Karşılaştırması"
+        table_title = "Yıl Bazlı Ana Hesap Özeti"
     elif any(k in q for k in ["benford", "rakam"]):
         table = format_df_decimals(benford_df)
         table_title = "Benford Analizi"
 
-    yoy_commentary = generate_year_comparison_commentary(yillik_ozet_df, lang=lang)
+    kpi_line = ""
+    if kpis:
+        kpi_line = (
+            f"**Varlık:** **{fmt_num(kpis.get('assets', 0.0))} TL** | "
+            f"**Kaynak:** **{fmt_num(kpis.get('liabilities_equity', 0.0))} TL** | "
+            f"**Net Satış:** **{fmt_num(kpis.get('net_sales', 0.0))} TL** | "
+            f"**Net Kâr:** **{fmt_num(kpis.get('net_income', 0.0))} TL** | "
+            f"**Vergi:** **{fmt_num(kpis.get('est_tax', 0.0))} TL**\n\n"
+        )
+
+    yoy_commentary = kpi_line + generate_year_comparison_commentary(yillik_ozet_df, lang=lang)
 
     if api_key.strip():
         try:
@@ -489,7 +513,7 @@ def build_cfo_response(
                 f"Question: {question}\n"
                 f"Balance Sheet:\n{bilanco_df.to_string(index=False) if not bilanco_df.empty else 'N/A'}\n"
                 f"Income Statement:\n{gelir_df.to_string(index=False) if not gelir_df.empty else 'N/A'}\n"
-                f"YoY:\n{yillik_ozet_df.to_string(index=False) if not yillik_ozet_df.empty else 'N/A'}\n"
+                f"Yearly Summary:\n{yillik_ozet_df.to_string(index=False) if not yillik_ozet_df.empty else 'N/A'}\n"
                 f"Account:\n{acc_summary.to_string(index=False) if not acc_summary.empty else 'N/A'}"
             )
             ans = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt).text or ""
@@ -541,7 +565,7 @@ def export_excel_bytes(
     sheets = [
         ("Mali_Tablolar_Bilanco", bilanco_df),
         ("Mali_Tablolar_Gelir", gelir_df),
-        ("Yillik_Karsilastirma", yillik_ozet_df),
+        ("Yillik_Ozet", yillik_ozet_df),
         ("Donem_Ay_Ozeti", donem_ozeti_df),
         ("Ana_Mizan", mizan_df),
         ("Alt_Kirilim_Mizan", alt_mizan_df),
