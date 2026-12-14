@@ -15,6 +15,7 @@ from engines import (
     fmt_num,
     format_df_decimals,
     generate_year_comparison_commentary,
+    get_company_card,
     get_monthly_summary,
     ingest_files,
     load_journal,
@@ -41,6 +42,14 @@ st.markdown(
         border-bottom: 4px solid #10B981;
     }
     .jtf-hero p { margin: 4px 0 0 0; color: #DCE9F9; font-size: 0.9rem; }
+    .jtf-company-card {
+        background: #FFFFFF;
+        border: 1px solid #C8DDF2;
+        border-left: 5px solid #10B981;
+        border-radius: 10px;
+        padding: 12px 16px;
+        margin-bottom: 12px;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -53,16 +62,18 @@ if "reset_ver" not in st.session_state:
 
 UI = {
     "TR": {
-        "title": "JustThinkFinance | Çok Yıllı & Alt Kırılımlı e-Defter Denetim ve CFO Botu",
-        "subtitle": "Aktif/Pasif & Varlık/Kaynak • Mali Tablolar • Net Satış • Net Kâr • Vergi • Yevmiye & Hesap Arama",
+        "title": "JustThinkFinance | e-Defter Denetim, Firma Kartı & CFO Botu",
+        "subtitle": "Firma Bilgi Kartı • Dinamik Slider • Varlık/Kaynak • Net Satış • Net Kâr • Vergi • Yevmiye & Hesap Arama",
         "clear_chat": "Sohbeti Temizle",
         "reset_all": "Tümünü Temizle",
         "db_file": "SQLite Veritabanı Yolu",
-        "upload_lbl": "e-Defter Yükle (XML / ZIP — Çoklu Yıl & Ay)",
+        "upload_lbl": "e-Defter Yükle (XML / ZIP)",
         "save_btn": "DB'ye Kaydet",
         "year_lbl": "Yıl Filtresi",
         "period_lbl": "Ay / Dönem Filtresi (YYYY-MM)",
         "all_opt": "Tümü",
+        "min_amt_lbl": "Dinamik Min. Satır Tutarı (TL)",
+        "tax_rate_lbl": "Dinamik Vergi Oranı (%)",
         "api_lbl": "Gemini API Key (Opsiyonel)",
         "kpi_assets": "Varlık (Aktif)",
         "kpi_liab_eq": "Kaynak (Pasif)",
@@ -72,22 +83,24 @@ UI = {
         "tab_chat": "1. CFO & Denetim Chatbot",
         "tab_stmts": "2. Mali Tablolar (Aktif/Pasif & Gelir)",
         "tab_search": "3. Hesap & Yevmiye No Arama",
-        "tab_yoy": "4. Yıllar & Kırılımlar",
+        "tab_yoy": "4. Dönemler & Kırılımlar",
         "tab_audit": "5. Anormallik & Benford",
         "tab_excel": "6. Excel İndir",
-        "welcome": "Merhaba! e-Defter yüklediğinde dinamik analiz otomatik çalışır; **2. Sekmeden** Aktif/Pasif (Varlık/Kaynak) ve Mali Tabloları görebilir, aşağıdan doğrudan sohbet edebilirsin.",
+        "welcome": "Merhaba! e-Defter yüklediğinde **Firma Bilgi Kartı** ve **Dinamik Analiz** otomatik açılır; alttaki slider ile minimum satır tutarını ve vergi oranını anlık değiştirebilirsin.",
     },
     "EN": {
-        "title": "JustThinkFinance | Multi-Year & Sub-Account e-Defter Audit & CFO Bot",
-        "subtitle": "Assets/Liab. & Equity • Financial Statements • Net Sales • Net Income • Tax • Search",
+        "title": "JustThinkFinance | e-Defter Audit, Company Card & CFO Bot",
+        "subtitle": "Company Card • Dynamic Slider • Assets/Liab. & Eq. • Net Sales • Net Income • Tax • Search",
         "clear_chat": "Clear Chat",
         "reset_all": "Reset All",
         "db_file": "SQLite Database Path",
-        "upload_lbl": "Upload e-Defter (XML / ZIP — Multi-Year & Month)",
+        "upload_lbl": "Upload e-Defter (XML / ZIP)",
         "save_btn": "Save to DB",
         "year_lbl": "Year Filter",
         "period_lbl": "Month / Period Filter (YYYY-MM)",
         "all_opt": "ALL",
+        "min_amt_lbl": "Dynamic Min. Line Amount (TL)",
+        "tax_rate_lbl": "Dynamic Tax Rate (%)",
         "api_lbl": "Gemini API Key (Optional)",
         "kpi_assets": "Assets (Active)",
         "kpi_liab_eq": "Liab. & Eq. (Passive)",
@@ -97,10 +110,10 @@ UI = {
         "tab_chat": "1. CFO & Audit Chatbot",
         "tab_stmts": "2. Financial Statements",
         "tab_search": "3. Account & Journal Search",
-        "tab_yoy": "4. YoY & Breakdowns",
+        "tab_yoy": "4. Periods & Breakdowns",
         "tab_audit": "5. Anomalies & Benford",
         "tab_excel": "6. Export Excel",
-        "welcome": "Welcome! Dynamic analysis runs automatically upon upload; check **Tab 2** for Assets/Liabilities & Financial Statements or chat below.",
+        "welcome": "Welcome! Uploading e-Defter automatically shows the **Company Card** and **Dynamic Analysis**; adjust sliders anytime for live filtering.",
     },
 }
 
@@ -170,6 +183,24 @@ with st.sidebar:
     sel_period_raw = st.selectbox(t["period_lbl"], periods, index=0, key=f"per_{rv}")
     sel_period = "ALL" if sel_period_raw == t["all_opt"] else sel_period_raw
 
+    st.divider()
+    min_line_amt = st.slider(
+        t["min_amt_lbl"],
+        min_value=0.0,
+        max_value=1000000.0,
+        value=0.0,
+        step=1000.0,
+        key=f"sld_min_{rv}",
+    )
+    tax_pct = st.slider(
+        t["tax_rate_lbl"],
+        min_value=0,
+        max_value=50,
+        value=25,
+        step=1,
+        key=f"sld_tax_{rv}",
+    )
+
     secret_key = ""
     try:
         secret_key = str(st.secrets.get("GEMINI_API_KEY", ""))
@@ -183,8 +214,28 @@ with st.sidebar:
 
 st.markdown(f'<div class="jtf-hero"><h2>{t["title"]}</h2><p>{t["subtitle"]}</p></div>', unsafe_allow_html=True)
 
+# Firma Bilgi Kartı
+comp_card = get_company_card(db_path)
+if comp_card["total_lines"] > 0:
+    st.markdown(
+        f"""
+        <div class="jtf-company-card">
+            <strong>{'FİRMA BİLGİ KARTI' if lang_choice == 'TR' else 'COMPANY INFO CARD'}:</strong>
+            {comp_card['company_name']}  | 
+            <strong>{'VKN/No' if lang_choice == 'TR' else 'ID'}:</strong> {comp_card['company_id']}  | 
+            <strong>{'Yıllar' if lang_choice == 'TR' else 'Years'}:</strong> {', '.join(comp_card['years']) or '-'}  | 
+            <strong>{'Dönemler' if lang_choice == 'TR' else 'Periods'}:</strong> {', '.join(comp_card['periods']) or '-'}  | 
+            <strong>{'Satır' if lang_choice == 'TR' else 'Lines'}:</strong> {comp_card['total_lines']:,}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
 journal_df = load_journal(db_path, year_filter=sel_year, period_filter=sel_period)
-pack = build_statements_and_ratios(journal_df, lang=lang_choice, tax_rate=0.25)
+if not journal_df.empty and min_line_amt > 0:
+    journal_df = journal_df[(journal_df["Debit"] >= min_line_amt) | (journal_df["Credit"] >= min_line_amt)]
+
+pack = build_statements_and_ratios(journal_df, lang=lang_choice, tax_rate=tax_pct / 100.0)
 mizan_df = pack["mizan"]
 alt_mizan_df = pack["alt_mizan"]
 bilanco_df = pack["bilanco"]
@@ -223,8 +274,8 @@ with tab1:
         triggered_q = "120 alıcılar" if lang_choice == "TR" else "120 receivables"
     if b_q2.button("Mali Tablolar" if lang_choice == "TR" else "Financials", use_container_width=True):
         triggered_q = "mali tablolar aktif pasif gelir" if lang_choice == "TR" else "financial statements assets liabilities income"
-    if b_q3.button("Yılları Karşılaştır" if lang_choice == "TR" else "Compare Years", use_container_width=True):
-        triggered_q = "yılları karşılaştır" if lang_choice == "TR" else "compare years"
+    if b_q3.button("Yıl / Dönem Özeti" if lang_choice == "TR" else "Year / Period Summary", use_container_width=True):
+        triggered_q = "yıl ve dönem özeti" if lang_choice == "TR" else "year and period summary"
     if b_q4.button("Alacak Devir Hızı" if lang_choice == "TR" else "AR Turnover", use_container_width=True):
         triggered_q = "alacak devir hızı ve cari oran" if lang_choice == "TR" else "receivables turnover and current ratio"
     if b_q5.button("Benford Analizi" if lang_choice == "TR" else "Benford Check", use_container_width=True):
@@ -325,9 +376,9 @@ with tab6:
     )
 
 typed_q = st.chat_input(
-    "Örn: 'mali tablolar', '120.01', 'yılları karşılaştır', 'alacak devir hızı'..."
+    "Örn: 'mali tablolar', '120.01', 'yıl özeti', 'alacak devir hızı'..."
     if lang_choice == "TR"
-    else "E.g. 'financial statements', '120.01', 'compare years', 'ar turnover'..."
+    else "E.g. 'financial statements', '120.01', 'year summary', 'ar turnover'..."
 )
 active_q = typed_q or triggered_q
 
