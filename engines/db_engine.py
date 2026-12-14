@@ -28,7 +28,7 @@ def _local_name(tag: str) -> str:
 def _get_conn(db_path: str) -> sqlite3.Connection:
     clean_path = (db_path or "data/edefter_24ay.db").strip()
     Path(clean_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(clean_path)
+    conn = sqlite3.connect(clean_path, check_same_thread=False)
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute(
@@ -65,16 +65,6 @@ def _get_conn(db_path: str) -> sqlite3.Connection:
         )
         """
     )
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(journal_entries)").fetchall()]
-    for c_name, c_def in [
-        ("company_name", "TEXT DEFAULT ''"),
-        ("company_id", "TEXT DEFAULT ''"),
-        ("main_code", "TEXT DEFAULT ''"),
-        ("main_name", "TEXT DEFAULT ''"),
-    ]:
-        if c_name not in cols:
-            conn.execute(f"ALTER TABLE journal_entries ADD COLUMN {c_name} {c_def}")
-
     conn.execute("CREATE INDEX IF NOT EXISTS idx_je_acc ON journal_entries(account_code)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_je_main ON journal_entries(main_code)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_je_ym ON journal_entries(period_ym)")
@@ -138,10 +128,6 @@ def _parse_xml_streaming(
     conn: sqlite3.Connection,
     existing_periods: set[str],
 ) -> tuple[int, bool]:
-    """
-    iterparse ile XML'i parça parça okur, işlenen her entryHeader'ı bellekten temizler (elem.clear())
-    ve 5.000 satırlık paketler halinde doğrudan SQLite'a yazar. RAM şişmesini önler.
-    """
     comp_name = ""
     comp_id = ""
     doc_ym = ""
@@ -271,10 +257,9 @@ def _parse_xml_streaming(
                         credit,
                     ))
 
-            # İşlenen fiş düğümünü RAM'den hemen serbest bırak
             elem.clear()
 
-            if len(batch) >= 5000:
+            if len(batch) >= 3000:
                 conn.executemany(
                     """
                     INSERT INTO journal_entries
@@ -340,38 +325,42 @@ def _refresh_company_profile(conn: sqlite3.Connection) -> None:
 
 
 def get_company_card(db_path: str) -> dict[str, Any]:
-    conn = _get_conn(db_path)
-    has_lines = conn.execute("SELECT COUNT(1) FROM journal_entries").fetchone()[0]
-    if not has_lines:
-        conn.execute("DELETE FROM company_profiles")
-        conn.commit()
-        conn.close()
-        return {"company_name": "", "company_id": "", "periods": [], "years": [], "total_lines": 0, "updated_at": ""}
+    empty_card = {"company_name": "", "company_id": "", "periods": [], "years": [], "total_lines": 0, "updated_at": ""}
+    try:
+        conn = _get_conn(db_path)
+        has_lines = conn.execute("SELECT COUNT(1) FROM journal_entries").fetchone()[0]
+        if not has_lines:
+            conn.execute("DELETE FROM company_profiles")
+            conn.commit()
+            conn.close()
+            return empty_card
 
-    row = conn.execute(
-        "SELECT company_name, company_id, periods_json, total_lines, updated_at FROM company_profiles WHERE company_key = 'ACTIVE'"
-    ).fetchone()
-    if not row:
-        _refresh_company_profile(conn)
-        conn.commit()
         row = conn.execute(
             "SELECT company_name, company_id, periods_json, total_lines, updated_at FROM company_profiles WHERE company_key = 'ACTIVE'"
         ).fetchone()
-    conn.close()
+        if not row:
+            _refresh_company_profile(conn)
+            conn.commit()
+            row = conn.execute(
+                "SELECT company_name, company_id, periods_json, total_lines, updated_at FROM company_profiles WHERE company_key = 'ACTIVE'"
+            ).fetchone()
+        conn.close()
 
-    if not row:
-        return {"company_name": "", "company_id": "", "periods": [], "years": [], "total_lines": 0, "updated_at": ""}
+        if not row:
+            return empty_card
 
-    periods = json.loads(row[2] or "[]")
-    years = sorted({p[:4] for p in periods if len(p) >= 4 and p[:4].isdigit()})
-    return {
-        "company_name": row[0],
-        "company_id": row[1],
-        "periods": periods,
-        "years": years,
-        "total_lines": int(row[3] or 0),
-        "updated_at": row[4] or "",
-    }
+        periods = json.loads(row[2] or "[]")
+        years = sorted({p[:4] for p in periods if len(p) >= 4 and p[:4].isdigit()})
+        return {
+            "company_name": row[0],
+            "company_id": row[1],
+            "periods": periods,
+            "years": years,
+            "total_lines": int(row[3] or 0),
+            "updated_at": row[4] or "",
+        }
+    except Exception:
+        return empty_card
 
 
 def ingest_files(uploaded_files: list[Any] | None, db_path: str) -> dict[str, Any]:
@@ -435,61 +424,67 @@ def ingest_files(uploaded_files: list[Any] | None, db_path: str) -> dict[str, An
 
 
 def get_monthly_summary(db_path: str) -> pd.DataFrame:
-    conn = _get_conn(db_path)
-    df = pd.read_sql_query(
-        """
-        SELECT
-            period_ym AS Period,
-            period_y AS Year,
-            COUNT(DISTINCT source_file) AS Files,
-            COUNT(DISTINCT entry_no) AS Entries,
-            COUNT(*) AS Lines,
-            ROUND(SUM(debit), 2) AS TotalDebit,
-            ROUND(SUM(credit), 2) AS TotalCredit,
-            ROUND(SUM(debit) - SUM(credit), 2) AS Diff
-        FROM journal_entries
-        GROUP BY period_ym, period_y
-        ORDER BY period_ym
-        """,
-        conn,
-    )
-    conn.close()
-    return df
+    try:
+        conn = _get_conn(db_path)
+        df = pd.read_sql_query(
+            """
+            SELECT
+                period_ym AS Period,
+                period_y AS Year,
+                COUNT(DISTINCT source_file) AS Files,
+                COUNT(DISTINCT entry_no) AS Entries,
+                COUNT(*) AS Lines,
+                ROUND(SUM(debit), 2) AS TotalDebit,
+                ROUND(SUM(credit), 2) AS TotalCredit,
+                ROUND(SUM(debit) - SUM(credit), 2) AS Diff
+            FROM journal_entries
+            GROUP BY period_ym, period_y
+            ORDER BY period_ym
+            """,
+            conn,
+        )
+        conn.close()
+        return df
+    except Exception:
+        return pd.DataFrame()
 
 
 def load_journal(db_path: str, year_filter: str = "ALL", period_filter: str = "ALL") -> pd.DataFrame:
-    conn = _get_conn(db_path)
-    clauses = ["1=1"]
-    params: list[Any] = []
+    try:
+        conn = _get_conn(db_path)
+        clauses = ["1=1"]
+        params: list[Any] = []
 
-    if year_filter and year_filter != "ALL":
-        clauses.append("period_y = ?")
-        params.append(year_filter)
-    if period_filter and period_filter != "ALL":
-        clauses.append("period_ym = ?")
-        params.append(period_filter)
+        if year_filter and year_filter != "ALL":
+            clauses.append("period_y = ?")
+            params.append(year_filter)
+        if period_filter and period_filter != "ALL":
+            clauses.append("period_ym = ?")
+            params.append(period_filter)
 
-    df = pd.read_sql_query(
-        f"""
-        SELECT
-            period_ym AS Period, period_y AS Year, entry_date AS Date, entry_no AS EntryNo,
-            CASE
-                WHEN LENGTH(TRIM(main_code)) >= 3 THEN TRIM(main_code)
-                ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
-            END AS MainCode,
-            COALESCE(NULLIF(TRIM(main_name), ''), TRIM(account_name), '') AS MainName,
-            account_code AS AccountCode, COALESCE(TRIM(account_name), '') AS AccountName,
-            description AS Description, debit AS Debit, credit AS Credit,
-            ROUND(debit - credit, 2) AS Net
-        FROM journal_entries
-        WHERE {' AND '.join(clauses)}
-        ORDER BY period_ym, entry_date, id
-        """,
-        conn,
-        params=params,
-    )
-    conn.close()
-    return df
+        df = pd.read_sql_query(
+            f"""
+            SELECT
+                period_ym AS Period, period_y AS Year, entry_date AS Date, entry_no AS EntryNo,
+                CASE
+                    WHEN LENGTH(TRIM(main_code)) >= 3 THEN TRIM(main_code)
+                    ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
+                END AS MainCode,
+                COALESCE(NULLIF(TRIM(main_name), ''), TRIM(account_name), '') AS MainName,
+                account_code AS AccountCode, COALESCE(TRIM(account_name), '') AS AccountName,
+                description AS Description, debit AS Debit, credit AS Credit,
+                ROUND(debit - credit, 2) AS Net
+            FROM journal_entries
+            WHERE {' AND '.join(clauses)}
+            ORDER BY period_ym, entry_date, id
+            """,
+            conn,
+            params=params,
+        )
+        conn.close()
+        return df
+    except Exception:
+        return pd.DataFrame()
 
 
 def query_by_entry_no(
@@ -540,7 +535,7 @@ def query_by_entry_no(
         FROM journal_entries
         WHERE {' AND '.join(clauses)}
         ORDER BY period_ym, entry_date, id
-        LIMIT 1000
+        LIMIT 500
         """,
         conn,
         params=params,
@@ -648,7 +643,7 @@ def query_account_or_text(
         FROM journal_entries
         WHERE {where_sql}
         ORDER BY period_ym, entry_date, id
-        LIMIT 500
+        LIMIT 250
         """,
         conn,
         params=params + extra_params,
@@ -658,83 +653,70 @@ def query_account_or_text(
 
 
 def compare_years_and_months(db_path: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    conn = _get_conn(db_path)
-    df = pd.read_sql_query(
-        """
-        SELECT
-            period_y AS Year,
-            period_ym AS Period,
-            CASE
-                WHEN LENGTH(TRIM(main_code)) >= 3 THEN TRIM(main_code)
-                ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
-            END AS MainAccount,
-            MAX(COALESCE(NULLIF(TRIM(main_name), ''), TRIM(account_name), '')) AS MainName,
-            account_code AS SubAccount,
-            MAX(COALESCE(account_name, '')) AS SubName,
-            ROUND(SUM(debit) - SUM(credit), 2) AS NetBalance
-        FROM journal_entries
-        WHERE LENGTH(
-            CASE
-                WHEN LENGTH(TRIM(main_code)) >= 3 THEN TRIM(main_code)
-                ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
-            END
-        ) >= 3
-        GROUP BY period_y, period_ym, MainAccount, account_code
-        ORDER BY period_ym, account_code
-        """,
-        conn,
-    )
-    conn.close()
-    if df.empty:
+    try:
+        conn = _get_conn(db_path)
+        df = pd.read_sql_query(
+            """
+            SELECT
+                period_y AS Year,
+                period_ym AS Period,
+                CASE
+                    WHEN LENGTH(TRIM(main_code)) >= 3 THEN TRIM(main_code)
+                    ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
+                END AS MainAccount,
+                MAX(COALESCE(NULLIF(TRIM(main_name), ''), TRIM(account_name), '')) AS MainName,
+                account_code AS SubAccount,
+                MAX(COALESCE(account_name, '')) AS SubName,
+                ROUND(SUM(debit) - SUM(credit), 2) AS NetBalance
+            FROM journal_entries
+            WHERE LENGTH(
+                CASE
+                    WHEN LENGTH(TRIM(main_code)) >= 3 THEN TRIM(main_code)
+                    ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
+                END
+            ) >= 3
+            GROUP BY period_y, period_ym, MainAccount, account_code
+            ORDER BY period_ym, account_code
+            """,
+            conn,
+        )
+        conn.close()
+        if df.empty:
+            return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+        df["MainName"] = df["MainName"].fillna("").astype(str)
+        df["SubName"] = df["SubName"].fillna("").astype(str)
+
+        yr_main = df.pivot_table(
+            index=["MainAccount", "MainName"],
+            columns="Year",
+            values="NetBalance",
+            aggfunc="sum",
+            fill_value=0.0,
+            dropna=False,
+        ).reset_index()
+
+        yr_sub = df.pivot_table(
+            index=["MainAccount", "SubAccount", "SubName"],
+            columns="Year",
+            values="NetBalance",
+            aggfunc="sum",
+            fill_value=0.0,
+            dropna=False,
+        ).reset_index()
+
+        mo_piv = df.pivot_table(
+            index=["MainAccount", "MainName"],
+            columns="Period",
+            values="NetBalance",
+            aggfunc="sum",
+            fill_value=0.0,
+            dropna=False,
+        ).reset_index()
+
+        return yr_main, yr_sub, mo_piv
+    except Exception:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
-
-    df["MainName"] = df["MainName"].fillna("").astype(str)
-    df["SubName"] = df["SubName"].fillna("").astype(str)
-
-    yr_main = df.pivot_table(
-        index=["MainAccount", "MainName"],
-        columns="Year",
-        values="NetBalance",
-        aggfunc="sum",
-        fill_value=0.0,
-        dropna=False,
-    ).reset_index()
-    yrs = sorted([c for c in yr_main.columns if c not in ("MainAccount", "MainName")])
-    if len(yrs) >= 2:
-        y_prev, y_curr = yrs[-2], yrs[-1]
-        yr_main[f"Fark ({y_curr}-{y_prev})"] = (yr_main[y_curr] - yr_main[y_prev]).round(2)
-        yr_main["Değişim (%)"] = yr_main.apply(
-            lambda r: round(((r[y_curr] - r[y_prev]) / abs(r[y_prev])) * 100.0, 2) if abs(r[y_prev]) > 0.001 else 0.0,
-            axis=1,
-        )
-
-    yr_sub = df.pivot_table(
-        index=["MainAccount", "SubAccount", "SubName"],
-        columns="Year",
-        values="NetBalance",
-        aggfunc="sum",
-        fill_value=0.0,
-        dropna=False,
-    ).reset_index()
-    yrs_s = sorted([c for c in yr_sub.columns if c not in ("MainAccount", "SubAccount", "SubName")])
-    if len(yrs_s) >= 2:
-        y1, y2 = yrs_s[-2], yrs_s[-1]
-        yr_sub[f"Fark ({y2}-{y1})"] = (yr_sub[y2] - yr_sub[y1]).round(2)
-        yr_sub["Değişim (%)"] = yr_sub.apply(
-            lambda r: round(((r[y2] - r[y1]) / abs(r[y1])) * 100.0, 2) if abs(r[y1]) > 0.001 else 0.0,
-            axis=1,
-        )
-
-    mo_piv = df.pivot_table(
-        index=["MainAccount", "MainName"],
-        columns="Period",
-        values="NetBalance",
-        aggfunc="sum",
-        fill_value=0.0,
-        dropna=False,
-    ).reset_index()
-
-    return yr_main, yr_sub, mo_piv
 
 
 def clear_db(db_path: str) -> None:
