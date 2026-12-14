@@ -1,6 +1,7 @@
 from .cfo_audit_engine import (
     analyze_benford,
     build_cfo_response,
+    build_dynamic_upload_analysis,
     build_statements_and_ratios,
     detect_ledger_anomalies,
     export_excel_bytes,
@@ -22,6 +23,7 @@ __all__ = [
     "fmt_num",
     "format_df_decimals",
     "build_statements_and_ratios",
+    "build_dynamic_upload_analysis",
     "generate_year_comparison_commentary",
     "detect_ledger_anomalies",
     "analyze_benford",
