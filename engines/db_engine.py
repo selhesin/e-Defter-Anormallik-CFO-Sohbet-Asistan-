@@ -278,13 +278,13 @@ def load_journal(db_path: str, year_filter: str = "ALL", period_filter: str = "A
                 WHEN LENGTH(TRIM(main_code)) >= 3 THEN TRIM(main_code)
                 ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
             END AS MainCode,
-            COALESCE(NULLIF(TRIM(main_name), ''), TRIM(account_name)) AS MainName,
-            account_code AS AccountCode, account_name AS AccountName,
+            COALESCE(NULLIF(TRIM(main_name), ''), TRIM(account_name), '') AS MainName,
+            account_code AS AccountCode, COALESCE(TRIM(account_name), '') AS AccountName,
             description AS Description, debit AS Debit, credit AS Credit,
             ROUND(debit - credit, 2) AS Net
         FROM journal_entries
         WHERE {' AND '.join(clauses)}
-        ORDER BY period_ym, entry_date, CAST(entry_no AS INTEGER), id
+        ORDER BY period_ym, entry_date, id
         """,
         conn,
         params=params,
@@ -340,7 +340,7 @@ def query_by_entry_no(
             ROUND(debit - credit, 2) AS Net
         FROM journal_entries
         WHERE {' AND '.join(clauses)}
-        ORDER BY period_ym, entry_date, CAST(entry_no AS INTEGER), id
+        ORDER BY period_ym, entry_date, id
         LIMIT 1000
         """,
         conn,
@@ -427,7 +427,7 @@ def query_account_or_text(
                 ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
             END AS MainCode,
             account_code AS AccountCode,
-            MAX(account_name) AS AccountName,
+            MAX(COALESCE(account_name, '')) AS AccountName,
             COUNT(*) AS TxCount,
             ROUND(SUM(debit), 2) AS TotalDebit,
             ROUND(SUM(credit), 2) AS TotalCredit,
@@ -448,7 +448,7 @@ def query_account_or_text(
             debit AS Debit, credit AS Credit, ROUND(debit - credit, 2) AS Net
         FROM journal_entries
         WHERE {where_sql}
-        ORDER BY period_ym, entry_date, CAST(entry_no AS INTEGER), id
+        ORDER BY period_ym, entry_date, id
         LIMIT 500
         """,
         conn,
@@ -469,9 +469,9 @@ def compare_years_and_months(db_path: str) -> tuple[pd.DataFrame, pd.DataFrame, 
                 WHEN LENGTH(TRIM(main_code)) >= 3 THEN TRIM(main_code)
                 ELSE SUBSTR(REPLACE(REPLACE(REPLACE(TRIM(account_code), '.', ''), ' ', ''), '-', ''), 1, 3)
             END AS MainAccount,
-            MAX(COALESCE(NULLIF(TRIM(main_name), ''), TRIM(account_name))) AS MainName,
+            MAX(COALESCE(NULLIF(TRIM(main_name), ''), TRIM(account_name), '')) AS MainName,
             account_code AS SubAccount,
-            MAX(account_name) AS SubName,
+            MAX(COALESCE(account_name, '')) AS SubName,
             ROUND(SUM(debit) - SUM(credit), 2) AS NetBalance
         FROM journal_entries
         WHERE LENGTH(
@@ -489,12 +489,16 @@ def compare_years_and_months(db_path: str) -> tuple[pd.DataFrame, pd.DataFrame, 
     if df.empty:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
+    df["MainName"] = df["MainName"].fillna("").astype(str)
+    df["SubName"] = df["SubName"].fillna("").astype(str)
+
     yr_main = df.pivot_table(
         index=["MainAccount", "MainName"],
         columns="Year",
         values="NetBalance",
         aggfunc="sum",
         fill_value=0.0,
+        dropna=False,
     ).reset_index()
     yrs = sorted([c for c in yr_main.columns if c not in ("MainAccount", "MainName")])
     if len(yrs) >= 2:
@@ -511,6 +515,7 @@ def compare_years_and_months(db_path: str) -> tuple[pd.DataFrame, pd.DataFrame, 
         values="NetBalance",
         aggfunc="sum",
         fill_value=0.0,
+        dropna=False,
     ).reset_index()
     yrs_s = sorted([c for c in yr_sub.columns if c not in ("MainAccount", "SubAccount", "SubName")])
     if len(yrs_s) >= 2:
@@ -527,6 +532,7 @@ def compare_years_and_months(db_path: str) -> tuple[pd.DataFrame, pd.DataFrame, 
         values="NetBalance",
         aggfunc="sum",
         fill_value=0.0,
+        dropna=False,
     ).reset_index()
 
     return yr_main, yr_sub, mo_piv
