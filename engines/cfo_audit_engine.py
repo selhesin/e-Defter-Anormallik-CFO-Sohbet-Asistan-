@@ -6,7 +6,6 @@ import re
 from typing import Any
 
 import pandas as pd
-from google import genai
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 
@@ -31,8 +30,8 @@ def format_df_decimals(
         "Rakam", "Digit", "Adet", "Count",
     ),
 ) -> pd.DataFrame:
-    if df is None or df.empty:
-        return df
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return pd.DataFrame()
     out = df.copy()
     for col in out.columns:
         if col in skip_cols:
@@ -47,42 +46,66 @@ def _clean_code3(code: Any) -> str:
     return digits[:3] if len(digits) >= 3 else ""
 
 
+def _empty_pack() -> dict[str, Any]:
+    empty = pd.DataFrame()
+    return {
+        "mizan": empty,
+        "alt_mizan": empty,
+        "bilanco": empty,
+        "aktif_tablo": empty,
+        "pasif_tablo": empty,
+        "gelir": empty,
+        "yillik_ozet": empty,
+        "donem_ozeti": empty,
+        "rasyolar": empty,
+        "kpis": {
+            "assets": 0.0,
+            "liabilities_equity": 0.0,
+            "net_sales": 0.0,
+            "net_income": 0.0,
+            "est_tax": 0.0,
+            "current_ratio": 0.0,
+            "receivables_turnover": 0.0,
+            "dso_days": 0.0,
+        },
+    }
+
+
 def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: float = 0.25) -> dict[str, Any]:
-    if df_j is None or df_j.empty:
-        empty = pd.DataFrame()
-        return {
-            "mizan": empty,
-            "alt_mizan": empty,
-            "bilanco": empty,
-            "aktif_tablo": empty,
-            "pasif_tablo": empty,
-            "gelir": empty,
-            "yillik_ozet": empty,
-            "donem_ozeti": empty,
-            "rasyolar": empty,
-            "kpis": {
-                "assets": 0.0,
-                "liabilities_equity": 0.0,
-                "net_sales": 0.0,
-                "net_income": 0.0,
-                "est_tax": 0.0,
-                "current_ratio": 0.0,
-                "receivables_turnover": 0.0,
-                "dso_days": 0.0,
-            },
-        }
+    if df_j is None or not isinstance(df_j, pd.DataFrame) or df_j.empty:
+        return _empty_pack()
 
     work = df_j.copy()
-    c_main = work["MainCode"].map(_clean_code3) if "MainCode" in work.columns else pd.Series([""] * len(work), index=work.index)
-    c_acc = work["AccountCode"].map(_clean_code3) if "AccountCode" in work.columns else pd.Series([""] * len(work), index=work.index)
+    for req_col, default_val in [
+        ("AccountCode", ""),
+        ("AccountName", ""),
+        ("MainCode", ""),
+        ("MainName", ""),
+        ("Debit", 0.0),
+        ("Credit", 0.0),
+        ("Year", "Unknown"),
+        ("Period", "Unknown"),
+    ]:
+        if req_col not in work.columns:
+            work[req_col] = default_val
+
+    work["Debit"] = pd.to_numeric(work["Debit"], errors="coerce").fillna(0.0)
+    work["Credit"] = pd.to_numeric(work["Credit"], errors="coerce").fillna(0.0)
+
+    c_main = work["MainCode"].map(_clean_code3)
+    c_acc = work["AccountCode"].map(_clean_code3)
     work["MainAcc"] = c_main.where(c_main.str.len() == 3, c_acc)
     work = work[work["MainAcc"].str.len() == 3]
 
-    main_name_col = "MainName" if "MainName" in work.columns else "AccountName"
+    if work.empty:
+        return _empty_pack()
+
+    work["EffectiveMainName"] = work["MainName"].where(work["MainName"].astype(str).str.strip() != "", work["AccountName"])
+
     mizan = (
         work.groupby("MainAcc", as_index=False)
         .agg(
-            AccountName=(main_name_col, "first"),
+            AccountName=("EffectiveMainName", "first"),
             DebitSum=("Debit", "sum"),
             CreditSum=("Credit", "sum"),
         )
@@ -104,9 +127,9 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
     alt_mizan["CreditBal"] = (alt_mizan["CreditSum"] - alt_mizan["DebitSum"]).clip(lower=0.0).round(2)
 
     def net_by_prefix(mz: pd.DataFrame, prefixes: tuple[str, ...], side: str = "D") -> float:
-        if mz.empty:
+        if mz is None or mz.empty:
             return 0.0
-        sub = mz[mz["MainAcc"].str.startswith(prefixes)]
+        sub = mz[mz["MainAcc"].astype(str).str.startswith(prefixes)]
         if sub.empty:
             return 0.0
         if side == "D":
@@ -238,7 +261,7 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
         ymz = grp.groupby("MainAcc", as_index=False).agg(DebitSum=("Debit", "sum"), CreditSum=("Credit", "sum"))
         yb = compute_block(ymz)
         yr_rows.append({
-            "Year": yr,
+            "Year": str(yr),
             "Varlık (Aktif)" if lang == "TR" else "Assets": yb["assets"],
             "Kaynak (Pasif)" if lang == "TR" else "Liab_Equity": yb["liabilities_equity"],
             "Net Satış" if lang == "TR" else "Net_Sales": yb["net_sales"],
@@ -252,8 +275,8 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
         pm = grp.groupby("MainAcc", as_index=False).agg(DebitSum=("Debit", "sum"), CreditSum=("Credit", "sum"))
         pb = compute_block(pm)
         period_rows.append({
-            "Year": yr,
-            "Period": per,
+            "Year": str(yr),
+            "Period": str(per),
             "Varlık (Aktif)" if lang == "TR" else "Assets": pb["assets"],
             "Kaynak (Pasif)" if lang == "TR" else "Liab_Equity": pb["liabilities_equity"],
             "Net Satış" if lang == "TR" else "Net_Sales": pb["net_sales"],
@@ -302,7 +325,7 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
 
 
 def generate_year_comparison_commentary(yillik_ozet_df: pd.DataFrame, lang: str = "TR") -> str:
-    if yillik_ozet_df is None or len(yillik_ozet_df) < 2:
+    if yillik_ozet_df is None or not isinstance(yillik_ozet_df, pd.DataFrame) or len(yillik_ozet_df) < 2:
         return (
             "Upload at least 2 years of e-Defter files for Year-over-Year comparison."
             if lang == "EN"
@@ -314,6 +337,8 @@ def generate_year_comparison_commentary(yillik_ozet_df: pd.DataFrame, lang: str 
     y1, y2 = prev["Year"], curr["Year"]
 
     def delta_str(col: str) -> str:
+        if col not in df.columns:
+            return "-"
         v1, v2 = float(prev[col]), float(curr[col])
         diff = v2 - v1
         pct = ((diff / abs(v1)) * 100.0) if abs(v1) > 0.001 else 0.0
@@ -345,20 +370,23 @@ def build_dynamic_upload_analysis(
     yillik_ozet_df: pd.DataFrame,
     lang: str = "TR",
 ) -> tuple[str, pd.DataFrame | None, str]:
-    if df_j is None or df_j.empty:
+    if df_j is None or not isinstance(df_j, pd.DataFrame) or df_j.empty:
         return ("Henüz e-Defter satırı yüklenmedi." if lang == "TR" else "No e-Defter lines loaded."), None, ""
 
-    periods = sorted(df_j["Period"].dropna().unique().tolist())
-    years = sorted(df_j["Year"].dropna().unique().tolist())
+    periods = sorted(df_j["Period"].dropna().astype(str).unique().tolist()) if "Period" in df_j.columns else []
+    years = sorted(df_j["Year"].dropna().astype(str).unique().tolist()) if "Year" in df_j.columns else []
+    net_col = df_j["Net"] if "Net" in df_j.columns else (df_j["Debit"] - df_j["Credit"])
+
     sub_top = (
-        df_j.groupby(["AccountCode", "AccountName"], as_index=False)
-        .agg(Debit=("Debit", "sum"), Credit=("Credit", "sum"), Net=("Net", "sum"))
+        df_j.assign(_Net=net_col)
+        .groupby(["AccountCode", "AccountName"], as_index=False)
+        .agg(Debit=("Debit", "sum"), Credit=("Credit", "sum"), Net=("_Net", "sum"))
     )
     sub_top["Hacim"] = sub_top["Debit"] + sub_top["Credit"]
     sub_top = sub_top.sort_values("Hacim", ascending=False).head(8).drop(columns=["Hacim"])
 
     text = (
-        f"### Dinamik e-Defter Analizi ({', '.join(years)} | {', '.join(periods)})\n"
+        f"### Dinamik e-Defter Analizi ({', '.join(years) or '-'} | {', '.join(periods) or '-'})\n"
         f"- **Satır Sayısı:** **{len(df_j):,}** | **Toplam Borç:** **{fmt_num(df_j['Debit'].sum())} TL** | **Toplam Alacak:** **{fmt_num(df_j['Credit'].sum())} TL**\n"
         f"- **Varlık / Aktif:** **{fmt_num(kpis['assets'])} TL** → **Kaynak / Pasif:** **{fmt_num(kpis['liabilities_equity'])} TL**\n"
         f"- **Net Satış:** **{fmt_num(kpis['net_sales'])} TL** → **Net Kâr:** **{fmt_num(kpis['net_income'])} TL** → **Vergi:** **{fmt_num(kpis['est_tax'])} TL**\n"
@@ -368,24 +396,26 @@ def build_dynamic_upload_analysis(
 
 
 def detect_ledger_anomalies(df_j: pd.DataFrame, mizan: pd.DataFrame, lang: str = "TR") -> pd.DataFrame:
-    if df_j is None or df_j.empty:
+    if df_j is None or not isinstance(df_j, pd.DataFrame) or df_j.empty:
         return pd.DataFrame()
     findings: list[dict[str, str]] = []
-    entries = df_j.groupby(["Period", "EntryNo"], as_index=False).agg(Debit=("Debit", "sum"), Credit=("Credit", "sum"))
-    unbalanced = entries[(entries["Debit"] - entries["Credit"]).abs() > 0.05]
-    if not unbalanced.empty:
-        findings.append({
-            "Risk": "Yüksek",
-            "Tür": "Dengesiz Yevmiye Fişi",
-            "Detay": f"{len(unbalanced)} fişte Borç ≠ Alacak.",
-        })
+    if all(c in df_j.columns for c in ("Period", "EntryNo", "Debit", "Credit")):
+        entries = df_j.groupby(["Period", "EntryNo"], as_index=False).agg(Debit=("Debit", "sum"), Credit=("Credit", "sum"))
+        unbalanced = entries[(entries["Debit"] - entries["Credit"]).abs() > 0.05]
+        if not unbalanced.empty:
+            findings.append({
+                "Risk": "Yüksek",
+                "Tür": "Dengesiz Yevmiye Fişi",
+                "Detay": f"{len(unbalanced)} fişte Borç ≠ Alacak.",
+            })
     return pd.DataFrame(findings)
 
 
 def analyze_benford(df_j: pd.DataFrame, lang: str = "TR") -> pd.DataFrame:
-    if df_j is None or df_j.empty:
+    if df_j is None or not isinstance(df_j, pd.DataFrame) or df_j.empty:
         return pd.DataFrame()
     vals = pd.concat([df_j["Debit"], df_j["Credit"]], ignore_index=True)
+    vals = pd.to_numeric(vals, errors="coerce").dropna()
     vals = vals[vals >= 1.0]
     digits: list[int] = []
     for v in vals:
@@ -422,11 +452,11 @@ def build_cfo_response(
     bilanco_df: pd.DataFrame,
     gelir_df: pd.DataFrame,
 ) -> dict[str, Any]:
-    q = question.lower()
+    q = (question or "").lower()
     table: pd.DataFrame | None = None
     table_title = ""
 
-    if not acc_summary.empty:
+    if acc_summary is not None and not acc_summary.empty:
         table = format_df_decimals(acc_summary)
         table_title = "Hesap & Alt Kırılım Özeti (Ondalıklı)"
     elif any(k in q for k in ["mali tablo", "bilanço", "bilanco", "gelir", "aktif", "pasif", "varlık", "varlik", "kaynak"]):
@@ -439,10 +469,10 @@ def build_cfo_response(
         table = ratios_df
         table_title = "Rasyolar & Alacak Devir Hızı"
     elif any(k in q for k in ["ay", "dönem", "donem"]):
-        table = format_df_decimals(donem_ozeti_df if not donem_ozeti_df.empty else mo_comp_df.head(40))
+        table = format_df_decimals(donem_ozeti_df if (donem_ozeti_df is not None and not donem_ozeti_df.empty) else mo_comp_df.head(40))
         table_title = "Yıl ve Ay (Dönem) Bazlı Ayrıştırılmış Analiz"
     elif any(k in q for k in ["yıl", "yil", "önceki", "onceki", "karşılaştır", "karsilastir"]):
-        table = format_df_decimals(yr_main_df.head(40))
+        table = format_df_decimals(yr_main_df.head(40) if yr_main_df is not None else pd.DataFrame())
         table_title = "Yıllar Arası Ana Hesap Karşılaştırması"
     elif any(k in q for k in ["benford", "rakam"]):
         table = format_df_decimals(benford_df)
@@ -451,19 +481,25 @@ def build_cfo_response(
     yoy_commentary = generate_year_comparison_commentary(yillik_ozet_df, lang=lang)
 
     if api_key.strip():
-        client = genai.Client(api_key=api_key.strip())
-        prompt = (
-            f"Respond in {'English' if lang == 'EN' else 'Turkish'}. Format all numbers as 1.234.567,89 TL.\n"
-            f"Question: {question}\n"
-            f"Balance Sheet:\n{bilanco_df.to_string(index=False) if not bilanco_df.empty else 'N/A'}\n"
-            f"Income Statement:\n{gelir_df.to_string(index=False) if not gelir_df.empty else 'N/A'}\n"
-            f"YoY:\n{yillik_ozet_df.to_string(index=False) if not yillik_ozet_df.empty else 'N/A'}\n"
-            f"Account:\n{acc_summary.to_string(index=False) if not acc_summary.empty else 'N/A'}"
-        )
-        ans = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt).text or ""
-        return {"text": ans, "table": table, "table_title": table_title}
+        try:
+            from google import genai
+            client = genai.Client(api_key=api_key.strip())
+            prompt = (
+                f"Respond in {'English' if lang == 'EN' else 'Turkish'}. Format all numbers as 1.234.567,89 TL.\n"
+                f"Question: {question}\n"
+                f"Balance Sheet:\n{bilanco_df.to_string(index=False) if not bilanco_df.empty else 'N/A'}\n"
+                f"Income Statement:\n{gelir_df.to_string(index=False) if not gelir_df.empty else 'N/A'}\n"
+                f"YoY:\n{yillik_ozet_df.to_string(index=False) if not yillik_ozet_df.empty else 'N/A'}\n"
+                f"Account:\n{acc_summary.to_string(index=False) if not acc_summary.empty else 'N/A'}"
+            )
+            ans = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt).text or ""
+            if ans.strip():
+                return {"text": ans, "table": table, "table_title": table_title}
+        except Exception as exc:
+            err_msg = f"*(Gemini API yanıtı alınamadı: {exc} — yerel özet sunuluyor)*\n\n"
+            return {"text": err_msg + yoy_commentary, "table": table, "table_title": table_title}
 
-    if not acc_summary.empty:
+    if acc_summary is not None and not acc_summary.empty:
         lines = [
             f"- **[{r['Period']}] {r['AccountCode']} ({r['AccountName']})**: Borç **{fmt_num(r['TotalDebit'])} TL**, Alacak **{fmt_num(r['TotalCredit'])} TL**, Net **{fmt_num(r['NetBalance'])} TL**"
             for _, r in acc_summary.iterrows()
@@ -492,7 +528,7 @@ def export_excel_bytes(
     hdr_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
 
     def add_df(ws, df: pd.DataFrame) -> None:
-        if df is None or df.empty:
+        if df is None or not isinstance(df, pd.DataFrame) or df.empty:
             ws.append(["No data"])
             return
         ws.append(list(df.columns))
