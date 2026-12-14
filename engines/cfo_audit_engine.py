@@ -13,9 +13,27 @@ from openpyxl.styles import Font, PatternFill
 BENFORD_EXP = {d: math.log10(1.0 + 1.0 / d) * 100.0 for d in range(1, 10)}
 
 
-def fmt_num(val: float) -> str:
-    s = f"{float(val):,.2f}"
-    return s.replace(",", "X").replace(".", ",").replace("X", ".")
+def fmt_num(val: Any) -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return "0,00"
+    try:
+        s = f"{float(val):,.2f}"
+        return s.replace(",", "X").replace(".", ",").replace("X", ".")
+    except (ValueError, TypeError):
+        return str(val)
+
+
+def format_df_decimals(df: pd.DataFrame, skip_cols: tuple[str, ...] = ("Year", "Period", "Date", "EntryNo", "MainCode", "AccountCode", "MainAccount", "SubAccount", "TxCount", "Files", "Entries", "Lines", "Rakam", "Digit", "Adet", "Count")) -> pd.DataFrame:
+    """DataFrame içindeki tüm sayısal sütunları 1.234.567,89 ondalıklı biçime çevirir."""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    for col in out.columns:
+        if col in skip_cols:
+            continue
+        if pd.api.types.is_numeric_dtype(out[col]):
+            out[col] = out[col].map(fmt_num)
+    return out
 
 
 def _clean_code3(code: Any) -> str:
@@ -28,9 +46,11 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
         empty = pd.DataFrame()
         return {
             "mizan": empty,
+            "alt_mizan": empty,
             "bilanco": empty,
             "gelir": empty,
             "donem_ozeti": empty,
+            "yillik_ozet": empty,
             "rasyolar": empty,
             "kpis": {
                 "assets": 0.0,
@@ -51,7 +71,7 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
     mizan = (
         work.groupby("MainAcc", as_index=False)
         .agg(
-            AccountName=("AccountName", "first"),
+            AccountName=("MainName", "first"),
             DebitSum=("Debit", "sum"),
             CreditSum=("Credit", "sum"),
         )
@@ -59,6 +79,18 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
     )
     mizan["DebitBal"] = (mizan["DebitSum"] - mizan["CreditSum"]).clip(lower=0.0).round(2)
     mizan["CreditBal"] = (mizan["CreditSum"] - mizan["DebitSum"]).clip(lower=0.0).round(2)
+
+    alt_mizan = (
+        work.groupby(["MainAcc", "AccountCode"], as_index=False)
+        .agg(
+            AccountName=("AccountName", "first"),
+            DebitSum=("Debit", "sum"),
+            CreditSum=("Credit", "sum"),
+        )
+        .sort_values(["MainAcc", "AccountCode"])
+    )
+    alt_mizan["DebitBal"] = (alt_mizan["DebitSum"] - alt_mizan["CreditSum"]).clip(lower=0.0).round(2)
+    alt_mizan["CreditBal"] = (alt_mizan["CreditSum"] - alt_mizan["DebitSum"]).clip(lower=0.0).round(2)
 
     def bal_from_mizan(mz: pd.DataFrame, codes: tuple[str, ...], side: str = "D") -> float:
         sub = mz[mz["MainAcc"].isin(codes)]
@@ -122,14 +154,37 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
 
     b = compute_block(mizan)
 
-    # Her Yıl ve Ay (Period: YYYY-MM) için ayrı satır üreten tablo
+    # Yıl Bazlı Özet (Yılları Karşılaştırmalı Analiz İçin)
+    yr_rows: list[dict[str, Any]] = []
+    for yr, grp in work.groupby("Year", sort=True):
+        ymz = grp.groupby("MainAcc", as_index=False).agg(DebitSum=("Debit", "sum"), CreditSum=("Credit", "sum"))
+        yb = compute_block(ymz)
+        if lang == "EN":
+            yr_rows.append({
+                "Year": yr,
+                "Assets": yb["assets"],
+                "Liab_Equity": yb["liabilities_equity"],
+                "Net_Sales": yb["net_sales"],
+                "Gross_Profit": yb["gross_profit"],
+                "Net_Income": yb["net_income"],
+                "Est_Tax": yb["est_tax"],
+            })
+        else:
+            yr_rows.append({
+                "Year": yr,
+                "Varlık": yb["assets"],
+                "Kaynak": yb["liabilities_equity"],
+                "Net Satış": yb["net_sales"],
+                "Brüt Kâr": yb["gross_profit"],
+                "Net Kâr": yb["net_income"],
+                "Vergi": yb["est_tax"],
+            })
+    yillik_ozet = pd.DataFrame(yr_rows)
+
+    # Yıl + Ay (Period) Bazlı Özet
     period_rows: list[dict[str, Any]] = []
     for (yr, per), grp in work.groupby(["Year", "Period"], sort=True):
-        pm = grp.groupby("MainAcc", as_index=False).agg(
-            AccountName=("AccountName", "first"),
-            DebitSum=("Debit", "sum"),
-            CreditSum=("Credit", "sum"),
-        )
+        pm = grp.groupby("MainAcc", as_index=False).agg(DebitSum=("Debit", "sum"), CreditSum=("Credit", "sum"))
         pb = compute_block(pm)
         if lang == "EN":
             period_rows.append({
@@ -143,8 +198,8 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
             })
         else:
             period_rows.append({
-                "Yıl": yr,
-                "Dönem (Ay)": per,
+                "Year": yr,
+                "Period": per,
                 "Varlık": pb["assets"],
                 "Kaynak": pb["liabilities_equity"],
                 "Net Satış": pb["net_sales"],
@@ -172,7 +227,7 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
             {"Line": "Operating Expenses (-63)", "Amount_TL": -b["opex"]},
             {"Line": "Pre-Tax Income", "Amount_TL": b["pre_tax_income"]},
             {"Line": f"Estimated Tax ({int(tax_rate*100)}%)", "Amount_TL": -b["est_tax"]},
-            {"Line": "Net Income (After Est. Tax)", "Amount_TL": b["net_income"]},
+            {"Line": "Net Income", "Amount_TL": b["net_income"]},
         ])
     else:
         bilanco = pd.DataFrame([
@@ -205,27 +260,29 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
 
     if lang == "EN":
         rasyolar = pd.DataFrame([
-            {"Ratio": "Current Ratio (CA / STL)", "Value": f"{curr_ratio:.2f}", "Note": "1.50+ generally healthy"},
-            {"Ratio": "Quick Ratio ((CA - Inv.) / STL)", "Value": f"{quick_ratio:.2f}", "Note": "Excludes inventory"},
-            {"Ratio": "Receivables Turnover (Net Sales / AR)", "Value": f"{ar_turnover:.2f}x", "Note": f"DSO: {dso_days:.1f} days"},
-            {"Ratio": "Gross Margin (%)", "Value": f"{gross_margin:.2f}%", "Note": "Gross profit / Net sales"},
-            {"Ratio": "Net Margin (%)", "Value": f"{net_margin:.2f}%", "Note": "Net income / Net sales"},
+            {"Ratio": "Current Ratio (CA / STL)", "Value": fmt_num(curr_ratio), "Note": "1,50+ generally healthy"},
+            {"Ratio": "Quick Ratio ((CA - Inv.) / STL)", "Value": fmt_num(quick_ratio), "Note": "Excludes inventory"},
+            {"Ratio": "Receivables Turnover (Net Sales / AR)", "Value": f"{fmt_num(ar_turnover)}x", "Note": f"DSO: {fmt_num(dso_days)} days"},
+            {"Ratio": "Gross Margin (%)", "Value": f"%{fmt_num(gross_margin)}", "Note": "Gross profit / Net sales"},
+            {"Ratio": "Net Margin (%)", "Value": f"%{fmt_num(net_margin)}", "Note": "Net income / Net sales"},
             {"Ratio": "Unallocated Class-7 (710-780)", "Value": fmt_num(b["unalloc_7"]), "Note": "TL"},
         ])
     else:
         rasyolar = pd.DataFrame([
-            {"Oran": "Cari Oran (Dönen Varlık / KVYK)", "Değer": f"{curr_ratio:.2f}", "Not": "1,50+ genelde sağlıklı"},
-            {"Oran": "Likidite Oranı ((Dönen - Stok) / KVYK)", "Değer": f"{quick_ratio:.2f}", "Not": "Stoksuz likidite"},
-            {"Oran": "Alacak Devir Hızı (Net Satış / Ticari Alacak)", "Değer": f"{ar_turnover:.2f}x", "Not": f"Tahsilat süresi: {dso_days:.1f} gün"},
-            {"Oran": "Brüt Kâr Marjı (%)", "Değer": f"%{gross_margin:.2f}", "Not": "Brüt kâr / Net satış"},
-            {"Oran": "Net Kâr Marjı (%)", "Değer": f"%{net_margin:.2f}", "Not": "Net kâr / Net satış"},
+            {"Oran": "Cari Oran (Dönen Varlık / KVYK)", "Değer": fmt_num(curr_ratio), "Not": "1,50+ genelde sağlıklı"},
+            {"Oran": "Likidite Oranı ((Dönen - Stok) / KVYK)", "Değer": fmt_num(quick_ratio), "Not": "Stoksuz likidite"},
+            {"Oran": "Alacak Devir Hızı (Net Satış / Ticari Alacak)", "Değer": f"{fmt_num(ar_turnover)}x", "Not": f"Tahsilat süresi: {fmt_num(dso_days)} gün"},
+            {"Oran": "Brüt Kâr Marjı (%)", "Değer": f"%{fmt_num(gross_margin)}", "Not": "Brüt kâr / Net satış"},
+            {"Oran": "Net Kâr Marjı (%)", "Değer": f"%{fmt_num(net_margin)}", "Not": "Net kâr / Net satış"},
             {"Oran": "Yansıtılmamış 7'li Hesaplar (710-780)", "Değer": fmt_num(b["unalloc_7"]), "Not": "TL"},
         ])
 
     return {
         "mizan": mizan,
+        "alt_mizan": alt_mizan,
         "bilanco": bilanco,
         "gelir": gelir,
+        "yillik_ozet": yillik_ozet,
         "donem_ozeti": donem_ozeti,
         "rasyolar": rasyolar,
         "kpis": {
@@ -239,6 +296,47 @@ def build_statements_and_ratios(df_j: pd.DataFrame, lang: str = "TR", tax_rate: 
             "dso_days": dso_days,
         },
     }
+
+
+def generate_year_comparison_commentary(yillik_ozet_df: pd.DataFrame, lang: str = "TR") -> str:
+    """Yüklenen yıllar arasında otomatik karşılaştırmalı finansal analiz metni üretir."""
+    if yillik_ozet_df is None or len(yillik_ozet_df) < 2:
+        return (
+            "Upload at least 2 years of e-Defter files to generate automated Year-over-Year comparative analysis."
+            if lang == "EN"
+            else "Yıllar arası karşılaştırmalı analiz için veritabanına en az 2 farklı yıla ait e-Defter yükleyin."
+        )
+
+    df = yillik_ozet_df.sort_values("Year").reset_index(drop=True)
+    prev = df.iloc[-2]
+    curr = df.iloc[-1]
+    y1, y2 = prev["Year"], curr["Year"]
+
+    def delta_str(col: str) -> str:
+        v1, v2 = float(prev[col]), float(curr[col])
+        diff = v2 - v1
+        pct = ((diff / abs(v1)) * 100.0) if abs(v1) > 0.001 else 0.0
+        sign = "+" if diff >= 0 else ""
+        return f"**{fmt_num(v1)} TL** → **{fmt_num(v2)} TL** ({sign}{fmt_num(diff)} TL | %{fmt_num(pct)})"
+
+    if lang == "EN":
+        return (
+            f"### Year-over-Year Comparative Financial Analysis ({y1} vs. {y2})\n\n"
+            f"- **Assets (Varlık):** {delta_str('Assets')}\n"
+            f"- **Liabilities & Equity (Kaynak):** {delta_str('Liab_Equity')}\n"
+            f"- **Net Sales (Net Satış):** {delta_str('Net_Sales')}\n"
+            f"- **Net Income (Net Kâr):** {delta_str('Net_Income')}\n"
+            f"- **Estimated Tax (Vergi):** {delta_str('Est_Tax')}\n"
+        )
+
+    return (
+        f"### Yüklenen Yıllar Karşılaştırmalı Finansal Analizi ({y1} vs. {y2})\n\n"
+        f"- **Varlık Toplamı:** {delta_str('Varlık')}\n"
+        f"- **Kaynak Toplamı:** {delta_str('Kaynak')}\n"
+        f"- **Net Satış:** {delta_str('Net Satış')}\n"
+        f"- **Net Kâr:** {delta_str('Net Kâr')}\n"
+        f"- **Vergi:** {delta_str('Vergi')}\n"
+    )
 
 
 def detect_ledger_anomalies(df_j: pd.DataFrame, mizan: pd.DataFrame, lang: str = "TR") -> pd.DataFrame:
@@ -312,8 +410,10 @@ def build_cfo_response(
     acc_summary: pd.DataFrame,
     anomalies_df: pd.DataFrame,
     ratios_df: pd.DataFrame,
-    yr_comp_df: pd.DataFrame,
+    yr_main_df: pd.DataFrame,
+    yr_sub_df: pd.DataFrame,
     mo_comp_df: pd.DataFrame,
+    yillik_ozet_df: pd.DataFrame,
     donem_ozeti_df: pd.DataFrame,
     benford_df: pd.DataFrame,
     bilanco_df: pd.DataFrame,
@@ -324,11 +424,8 @@ def build_cfo_response(
     table_title = ""
 
     if not acc_summary.empty:
-        t = acc_summary.copy()
-        for col in ("TotalDebit", "TotalCredit", "NetBalance"):
-            t[col] = t[col].map(fmt_num)
-        table = t
-        table_title = "Hesap Özeti — Dönem (Ay) Bazında" if lang == "TR" else "Account Summary by Period (Month)"
+        table = format_df_decimals(acc_summary)
+        table_title = "Hesap & Alt Kırılım Özeti (Ondalıklı)" if lang == "TR" else "Account & Sub-Account Summary"
     elif any(k in q for k in ["anormal", "hata", "bulgu", "ters", "denetim", "risk", "anomal", "audit"]):
         table = anomalies_df
         table_title = "Defter Anormallikleri" if lang == "TR" else "Ledger Anomalies"
@@ -336,21 +433,24 @@ def build_cfo_response(
         table = ratios_df
         table_title = "Rasyolar & Alacak Devir Hızı" if lang == "TR" else "Ratios & Receivables Turnover"
     elif any(k in q for k in ["ay", "dönem", "donem", "month", "period"]):
-        table = donem_ozeti_df if not donem_ozeti_df.empty else mo_comp_df.head(30)
-        table_title = "Yıl ve Ay (Dönem) Bazlı Ayrıştırılmış Karşılaştırma" if lang == "TR" else "Separated Year & Month Comparison"
+        table = format_df_decimals(donem_ozeti_df if not donem_ozeti_df.empty else mo_comp_df.head(40))
+        table_title = "Yıl ve Ay (Dönem) Bazlı Ayrıştırılmış Analiz" if lang == "TR" else "Separated Year & Month Analysis"
     elif any(k in q for k in ["yıl", "yil", "önceki", "onceki", "karşılaştır", "karsilastir", "year", "compare"]):
-        table = yr_comp_df.head(30)
-        table_title = "Yıllar Arası Karşılaştırma" if lang == "TR" else "Year-over-Year Comparison"
+        table = format_df_decimals(yr_main_df.head(40))
+        table_title = "Yıllar Arası Ana Hesap Karşılaştırması" if lang == "TR" else "Year-over-Year Main Account Comparison"
     elif any(k in q for k in ["benford", "rakam", "digit"]):
-        table = benford_df
+        table = format_df_decimals(benford_df)
         table_title = "Benford Analizi" if lang == "TR" else "Benford Analysis"
+
+    yoy_commentary = generate_year_comparison_commentary(yillik_ozet_df, lang=lang)
 
     if api_key.strip():
         client = genai.Client(api_key=api_key.strip())
         prompt = (
-            f"Respond in {'English' if lang == 'EN' else 'Turkish'}. Format numbers as 1.234.567,89 TL.\n"
-            "Separate multi-year and multi-month data by Year and Period (YYYY-MM).\n\n"
+            f"Respond in {'English' if lang == 'EN' else 'Turkish'}. Format all numbers with 2 decimals like 1.234.567,89 TL.\n"
+            "Analyze year-over-year changes and sub-account breakdowns clearly.\n\n"
             f"Question: {question}\n"
+            f"YoY Summary:\n{yillik_ozet_df.to_string(index=False) if not yillik_ozet_df.empty else 'N/A'}\n"
             f"Period Breakdown:\n{donem_ozeti_df.to_string(index=False) if not donem_ozeti_df.empty else 'N/A'}\n"
             f"Ratios:\n{ratios_df.to_string(index=False) if not ratios_df.empty else 'N/A'}\n"
             f"Anomalies:\n{anomalies_df.to_string(index=False) if not anomalies_df.empty else 'N/A'}\n"
@@ -361,34 +461,32 @@ def build_cfo_response(
 
     if not acc_summary.empty:
         lines = [
-            f"- **[{r['Period']}] {r['AccountCode']} — {r['AccountName']}**: "
+            f"- **[{r['Period']}] {r['AccountCode']} ({r['AccountName']})**: "
             f"{'Debit' if lang == 'EN' else 'Borç'} **{fmt_num(r['TotalDebit'])} TL**, "
             f"{'Credit' if lang == 'EN' else 'Alacak'} **{fmt_num(r['TotalCredit'])} TL**, "
-            f"{'Net' if lang == 'EN' else 'Net'} **{fmt_num(r['NetBalance'])} TL**"
+            f"{'Net' if lang == 'EN' else 'Net Bakiye'} **{fmt_num(r['NetBalance'])} TL**"
             for _, r in acc_summary.iterrows()
         ]
         return {"text": "\n".join(lines), "table": table, "table_title": table_title}
 
-    return {
-        "text": (
-            "Ask about an account (`120`, `600`, `receivables`), `months/periods`, `year comparison`, `anomalies`, or `ratios`."
-            if lang == "EN"
-            else "Hesap kodu (`120`, `600`, `alıcılar`), `dönem/ay ayrımı`, `yıl karşılaştırma`, `anormallikler` veya `rasyolar` yazabilirsin."
-        ),
-        "table": table,
-        "table_title": table_title,
-    }
+    if any(k in q for k in ["yıl", "yil", "önceki", "onceki", "karşılaştır", "karsilastir", "year", "compare"]):
+        return {"text": yoy_commentary, "table": table, "table_title": table_title}
+
+    return {"text": yoy_commentary, "table": table, "table_title": table_title}
 
 
 def export_excel_bytes(
     summary_df: pd.DataFrame,
+    yillik_ozet_df: pd.DataFrame,
     donem_ozeti_df: pd.DataFrame,
     mizan_df: pd.DataFrame,
+    alt_mizan_df: pd.DataFrame,
     bilanco_df: pd.DataFrame,
     gelir_df: pd.DataFrame,
     ratios_df: pd.DataFrame,
     anomalies_df: pd.DataFrame,
-    yr_comp_df: pd.DataFrame,
+    yr_main_df: pd.DataFrame,
+    yr_sub_df: pd.DataFrame,
     mo_comp_df: pd.DataFrame,
 ) -> bytes:
     wb = Workbook()
@@ -407,15 +505,18 @@ def export_excel_bytes(
             ws.append([None if pd.isna(v) else v for v in r.tolist()])
 
     sheets = [
-        ("Period_Breakdown", donem_ozeti_df),
-        ("Monthly_DB_Summary", summary_df),
-        ("Trial_Balance", mizan_df),
-        ("Balance_Sheet", bilanco_df),
-        ("Income_Statement", gelir_df),
-        ("Ratios", ratios_df),
-        ("Anomalies", anomalies_df),
-        ("Year_Comparison", yr_comp_df),
-        ("Month_Comparison", mo_comp_df),
+        ("Yillik_Karsilastirma", yillik_ozet_df),
+        ("Donem_Ay_Ozeti", donem_ozeti_df),
+        ("Ana_Mizan", mizan_df),
+        ("Alt_Kirilim_Mizan", alt_mizan_df),
+        ("Bilanco", bilanco_df),
+        ("Gelir_Tablosu", gelir_df),
+        ("Rasyolar", ratios_df),
+        ("Anormallikler", anomalies_df),
+        ("Yil_Ana_Hesap", yr_main_df),
+        ("Yil_Alt_Kirilim", yr_sub_df),
+        ("Ay_Karsilastirma", mo_comp_df),
+        ("Yuklenen_Dosyalar", summary_df),
     ]
     for idx, (title, df) in enumerate(sheets):
         ws = wb.active if idx == 0 else wb.create_sheet(title)
