@@ -16,14 +16,19 @@ MAX_MONTHS = 24
 
 
 def _local_name(tag: str) -> str:
+    if not tag:
+        return ""
     if "}" in tag:
-        return tag.split("}", 1)[1].lower()
-    return tag.lower()
+        return tag.split("}", 1)[1].strip().lower()
+    if ":" in tag:
+        return tag.split(":", 1)[1].strip().lower()
+    return tag.strip().lower()
 
 
 def _get_conn(db_path: str) -> sqlite3.Connection:
-    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
+    clean_path = (db_path or "data/edefter_multi.db").strip()
+    Path(clean_path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(clean_path)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS journal_entries (
@@ -132,7 +137,6 @@ def _extract_company_meta(root: ET.Element, file_name: str) -> tuple[str, str]:
         if not txt:
             continue
         if tag == "organizationidentifier" and not comp_name:
-            # Sayısal değilse kurum unvanıdır
             if not re.fullmatch(r"[\d\s-]+", txt):
                 comp_name = txt
             elif not comp_id:
@@ -163,6 +167,88 @@ def _extract_doc_period_fallback(root: ET.Element) -> str:
     return ""
 
 
+def _parse_detail_element(
+    det: ET.Element,
+    file_hash: str,
+    file_name: str,
+    comp_name: str,
+    comp_id: str,
+    entry_no: str,
+    entry_date: str,
+    ym: str,
+    doc_ym: str,
+    header_desc: str,
+) -> tuple[Any, ...] | None:
+    acc_main, acc_sub = "", ""
+    acc_main_name, acc_sub_name = "", ""
+    dc = ""
+    amt = 0.0
+    debit_val = 0.0
+    credit_val = 0.0
+    line_desc = ""
+    det_date = entry_date
+
+    for ch in det.iter():
+        tag = _local_name(ch.tag)
+        txt = (ch.text or "").strip()
+        if not txt:
+            continue
+        if tag in ("accountmainid", "mainaccountcode", "accountid") and not acc_main:
+            acc_main = txt
+        elif tag in ("accountsubid", "subaccountcode", "accountcode") and not acc_sub:
+            acc_sub = txt
+        elif tag in ("accountmaindescription", "mainaccountname") and not acc_main_name:
+            acc_main_name = txt
+        elif tag in ("accountsubdescription", "subaccountname", "accountname") and not acc_sub_name:
+            acc_sub_name = txt
+        elif tag in ("debitcreditcode", "drcr", "side") and not dc:
+            dc = txt.upper()
+        elif tag in ("debitamount", "borc", "borç"):
+            debit_val += _parse_amount(txt)
+        elif tag in ("creditamount", "alacak"):
+            credit_val += _parse_amount(txt)
+        elif tag == "amount":
+            amt = _parse_amount(txt)
+        elif tag in ("detailcomment", "lineexplanation") and not line_desc:
+            line_desc = txt
+        elif tag == "postingdate" and not det_date:
+            det_date = txt
+
+    d_iso, d_ym, d_yr = _normalize_date_and_period(det_date, ym if ym != "Bilinmiyor" else doc_ym, file_name)
+    full_code = acc_sub or acc_main
+    full_name = acc_sub_name or acc_main_name
+    main_code = _extract_main3(acc_main or full_code)
+    main_name = acc_main_name or full_name
+    desc = line_desc or header_desc
+
+    if debit_val > 0 or credit_val > 0:
+        debit = round(debit_val, 2)
+        credit = round(credit_val, 2)
+    else:
+        debit = round(amt, 2) if dc in ("D", "DEBIT", "B", "BORC", "BORÇ") else 0.0
+        credit = round(amt, 2) if dc in ("C", "CREDIT", "A", "ALACAK") else 0.0
+
+    if full_code or debit != 0.0 or credit != 0.0:
+        return (
+            file_hash,
+            file_name,
+            comp_name,
+            comp_id,
+            d_ym,
+            d_yr,
+            d_iso,
+            entry_no,
+            full_code,
+            full_name,
+            main_code,
+            main_name,
+            desc,
+            debit,
+            credit,
+        )
+    return None
+
+
 def _parse_xml(raw_bytes: bytes, file_name: str, file_hash: str) -> tuple[str, str, list[tuple[Any, ...]]]:
     root = ET.fromstring(raw_bytes)
     comp_name, comp_id = _extract_company_meta(root, file_name)
@@ -189,76 +275,42 @@ def _parse_xml(raw_bytes: bytes, file_name: str, file_hash: str) -> tuple[str, s
             elif tag in ("entrydetail", "lineitem", "detail"):
                 details.append(child)
 
-        iso_date, ym, yr = _normalize_date_and_period(entry_date, doc_ym, file_name)
+        iso_date, ym, _ = _normalize_date_and_period(entry_date, doc_ym, file_name)
 
         for det in details:
-            acc_main, acc_sub = "", ""
-            acc_main_name, acc_sub_name = "", ""
-            dc = ""
-            amt = 0.0
-            debit_val = 0.0
-            credit_val = 0.0
-            line_desc = ""
-            det_date = entry_date
+            parsed = _parse_detail_element(
+                det=det,
+                file_hash=file_hash,
+                file_name=file_name,
+                comp_name=comp_name,
+                comp_id=comp_id,
+                entry_no=entry_no,
+                entry_date=iso_date,
+                ym=ym,
+                doc_ym=doc_ym,
+                header_desc=header_desc,
+            )
+            if parsed is not None:
+                rows.append(parsed)
 
-            for ch in det.iter():
-                tag = _local_name(ch.tag)
-                txt = (ch.text or "").strip()
-                if not txt:
-                    continue
-                if tag == "accountmainid" and not acc_main:
-                    acc_main = txt
-                elif tag == "accountsubid" and not acc_sub:
-                    acc_sub = txt
-                elif tag == "accountmaindescription" and not acc_main_name:
-                    acc_main_name = txt
-                elif tag == "accountsubdescription" and not acc_sub_name:
-                    acc_sub_name = txt
-                elif tag in ("debitcreditcode", "drcr", "side") and not dc:
-                    dc = txt.upper()
-                elif tag in ("debitamount", "borc", "borç"):
-                    debit_val += _parse_amount(txt)
-                elif tag in ("creditamount", "alacak"):
-                    credit_val += _parse_amount(txt)
-                elif tag == "amount":
-                    amt = _parse_amount(txt)
-                elif tag in ("detailcomment", "lineexplanation") and not line_desc:
-                    line_desc = txt
-                elif tag == "postingdate" and not det_date:
-                    det_date = txt
-
-            d_iso, d_ym, d_yr = _normalize_date_and_period(det_date, ym if ym != "Bilinmiyor" else doc_ym, file_name)
-            full_code = acc_sub or acc_main
-            full_name = acc_sub_name or acc_main_name
-            main_code = _extract_main3(acc_main or full_code)
-            main_name = acc_main_name or full_name
-            desc = line_desc or header_desc
-
-            if debit_val > 0 or credit_val > 0:
-                debit = round(debit_val, 2)
-                credit = round(credit_val, 2)
-            else:
-                debit = round(amt, 2) if dc in ("D", "DEBIT", "B", "BORC", "BORÇ") else 0.0
-                credit = round(amt, 2) if dc in ("C", "CREDIT", "A", "ALACAK") else 0.0
-
-            if full_code or debit != 0.0 or credit != 0.0:
-                rows.append((
-                    file_hash,
-                    file_name,
-                    comp_name,
-                    comp_id,
-                    d_ym,
-                    d_yr,
-                    d_iso,
-                    entry_no,
-                    full_code,
-                    full_name,
-                    main_code,
-                    main_name,
-                    desc,
-                    debit,
-                    credit,
-                ))
+    # Fallback: entryDetail etiketleri farklı isimlendirilmişse tüm alt düğümlerde hesap+tutar ara
+    if not rows:
+        for el in root.iter():
+            if _local_name(el.tag) not in ("entryheader", "journalentry", "entry", "accountingentries"):
+                parsed = _parse_detail_element(
+                    det=el,
+                    file_hash=file_hash,
+                    file_name=file_name,
+                    comp_name=comp_name,
+                    comp_id=comp_id,
+                    entry_no="",
+                    entry_date="",
+                    ym="Bilinmiyor",
+                    doc_ym=doc_ym,
+                    header_desc="",
+                )
+                if parsed is not None and (parsed[13] != 0.0 or parsed[14] != 0.0):
+                    rows.append(parsed)
 
     return comp_name, comp_id, rows
 
